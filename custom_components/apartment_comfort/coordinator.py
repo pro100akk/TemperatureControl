@@ -427,6 +427,11 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 # A manual climate pause must not leave externally started
                 # radiator fans heating the room without a managed heat request.
                 await self._fan(0)
+            # A rejected request cannot consume the floor's runtime allowance.
+            # Ownership starts before the first service call, so ambiguous or
+            # partially successful starts still count towards the safety limit.
+            if self.decision.floor and self.config["floor_entity"] not in self.owned:
+                self.engine.floor_since = None
             self._check_commands()
             self.issues.extend(self.commands.issues())
             for entity in entity_ids(self.config, (*ACTUATOR_FIELDS, *EXHAUST_FIELDS)):
@@ -676,7 +681,12 @@ class ComfortCoordinator(DataUpdateCoordinator):
         if temperature_only and (self._minimum_setpoint(state) is None or state.state != "heat"):
             self.issues.append(f"{key}: requires heat state and valid min_temp")
             return False
-        if mode not in state.attributes.get("hvac_modes", []) or (not temperature_only and "off" not in state.attributes.get("hvac_modes", [])):
+        modes = state.attributes.get("hvac_modes", [])
+        if (key == "floor_entity" and set(modes) == {"off", "heat_cool"}
+                and isinstance(state.attributes.get("temperature"), (int, float))):
+            # Some floor thermostats expose their single setpoint in heat_cool.
+            mode = "heat_cool"
+        if mode not in modes or (not temperature_only and "off" not in modes):
             self.issues.append(f"{key}: requires {mode} and off modes")
             return False
         # Do not seize an already running external appliance on first contact.

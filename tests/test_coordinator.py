@@ -814,6 +814,30 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.states["climate.rad"].state, "off")
         self.assertTrue(self.c.stopping)
 
+    async def test_outage_reserve_starts_single_setpoint_floor_after_blocked_requests(self):
+        self.entry.options = dict(self.entry.data, floor_entity="climate.floor", floor_enabled=True,
+                                  floor_delay_minutes=0, floor_max_minutes=1, control_enabled=True,
+                                  heating_available_entity="binary_sensor.heating")
+        self.c = ComfortCoordinator(self.hass, self.entry)
+        self.states["binary_sensor.heating"] = state("off")
+        floor = self.states["climate.floor"] = state("off", hvac_modes=["off", "heat_cool"])
+        for now in (100, 200):
+            with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=now):
+                await self.c.async_tick()
+            self.assertTrue(self.c.decision.floor)
+            self.assertIsNone(self.c.engine.floor_since)
+            self.assertEqual(floor.state, "off")
+        floor.attributes["temperature"] = 32.5
+        with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=300):
+            await self.c.async_tick()
+        self.assertEqual(floor.state, "heat_cool")
+        self.assertEqual(floor.attributes["temperature"], self.c.decision.target)
+        self.assertEqual(self.c.engine.floor_since, 300)
+        with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=361):
+            await self.c.async_tick()
+        self.assertEqual(floor.state, "off")
+        self.assertTrue(self.c.engine.floor_locked)
+
     async def test_restart_retains_floor_runtime_limit(self):
         from time import time
         self.entry.options = self.entry.data | {"floor_entity": "climate.floor", "floor_enabled": True,
