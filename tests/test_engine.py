@@ -159,6 +159,12 @@ class PolicyTests(unittest.TestCase):
         self.evaluate(heating_available=None)
         self.assertFalse(self.evaluate(now=9000, heating_available=None).floor)
 
+    def test_running_floor_continues_through_start_threshold_until_room_target(self):
+        self.evaluate(heating_available=False)
+        self.assertTrue(self.evaluate(now=1801, heating_available=False).floor)
+        self.assertTrue(self.evaluate(now=1900, temperature=21.8, heating_available=False).floor)
+        self.assertFalse(self.evaluate(now=2000, temperature=22, heating_available=False).floor)
+
     def test_floor_disabled(self):
         self.engine.config["floor_enabled"] = False
         self.evaluate(heating_available=False)

@@ -36,6 +36,7 @@ POLICY_RANGES = {
     "pid_ki": (0, 0.5, 0.001), "pid_kd": (0, 5, 0.01),
     "pid_max_offset": (0.5, 5, 0.1),
     "deadband": (0.1, 2, 0.1), "floor_deficit": (0.5, 5, 0.1),
+    "floor_max_temperature": (16, 35, 0.5),
     "floor_delay_minutes": (5, 180, 1), "floor_max_minutes": (5, 180, 1),
     "ac_min_off_minutes": (5, 30, 1), "night_fan_percent": (0, 100, 1),
     "max_fan_percent": (0, 100, 1), "stale_minutes": (5, 1440, 1),

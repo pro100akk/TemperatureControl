@@ -251,7 +251,7 @@ class Engine:
                         else:
                             self.fan_ramp = None
                         d.fan_reason = "requested" if d.fan_percent else "speed_limit_zero"
-                if error >= c["floor_deficit"]:
+                if error >= c["floor_deficit"] or (self.floor_since is not None and error > 0):
                     if self.deficit_since is None:
                         self.deficit_since = now
                     delay_elapsed = now - self.deficit_since >= c["floor_delay_minutes"] * 60

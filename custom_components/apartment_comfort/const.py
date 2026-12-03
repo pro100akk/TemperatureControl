@@ -38,7 +38,7 @@ DEFAULTS = {
     "forecast_minutes": 30, "pid_kp": 0.5, "pid_ki": 0.01, "pid_kd": 0.1,
     "pid_max_offset": 3.0,
     "deadband": 0.3, "floor_deficit": 1.0, "floor_delay_minutes": 30,
-    "floor_max_minutes": 60, "ac_min_off_minutes": 5,
+    "floor_max_temperature": 27.0, "floor_max_minutes": 60, "ac_min_off_minutes": 5,
     "night_fan_percent": 30, "max_fan_percent": 100,
     "stale_minutes": 120, "co2_high": 1000, "co2_clear": 800,
     "humidity_high": 65, "humidity_clear": 58,

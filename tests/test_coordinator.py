@@ -554,7 +554,7 @@ class AdapterTests(unittest.TestCase):
         self.c.config["floor_entity"] = "climate.floor"
         self.states["climate.floor"] = state("off", hvac_modes=["off", "heat"], current_temperature=30)
         await self.c._climate("floor_entity", True, "heat", 22)
-        self.assertEqual(self.states["climate.floor"].attributes["temperature"], 22)
+        self.assertEqual(self.states["climate.floor"].attributes["temperature"], self.c.config["floor_max_temperature"])
 
     async def test_compensation_fahrenheit_and_disabled(self):
         self.c.inputs.temperature = 25.5
@@ -831,12 +831,51 @@ class AdapterTests(unittest.TestCase):
         with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=300):
             await self.c.async_tick()
         self.assertEqual(floor.state, "heat_cool")
-        self.assertEqual(floor.attributes["temperature"], self.c.decision.target)
+        self.assertEqual(floor.attributes["temperature"], self.c.config["floor_max_temperature"])
         self.assertEqual(self.c.engine.floor_since, 300)
         with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=361):
             await self.c.async_tick()
         self.assertEqual(floor.state, "off")
         self.assertTrue(self.c.engine.floor_locked)
+
+    async def test_floor_limit_waits_for_confirmation_and_rounds_down_in_fahrenheit(self):
+        self.c.config.update(floor_entity="climate.floor", floor_max_temperature=27)
+        self.hass.config.units.temperature_unit = "°F"
+        thermostat = self.states["climate.floor"] = state(
+            "off", hvac_modes=["off", "heat_cool"], min_temp=40, max_temp=100,
+            temperature=90, target_temp_step=1)
+        self.hass.services.async_call.side_effect = None
+        for _ in range(2):
+            self.assertFalse(await self.c._climate("floor_entity", True, "heat", 26))
+        self.hass.services.async_call.assert_awaited_once_with(
+            "climate", "set_temperature", {"entity_id": "climate.floor", "temperature": 80}, blocking=True)
+        thermostat.attributes["temperature"] = 80
+        self.hass.services.async_call.side_effect = self.apply_service
+        self.assertTrue(await self.c._climate("floor_entity", True, "heat", 26))
+        self.assertEqual(thermostat.state, "heat_cool")
+        thermostat.attributes["min_temp"] = 82
+        self.assertFalse(await self.c._climate("floor_entity", True, "heat", 26))
+        self.assertEqual(thermostat.state, "off")
+
+    async def test_outage_floor_can_start_while_radiator_standby_unconfirmed(self):
+        self.temperature_only_radiator()
+        self.entry.options = dict(self.entry.data, floor_entity="climate.floor", floor_enabled=True,
+                                  heating_available_entity="binary_sensor.heating", floor_delay_minutes=0,
+                                  control_enabled=True)
+        self.c = ComfortCoordinator(self.hass, self.entry)
+        self.states["binary_sensor.heating"] = state("off")
+        thermostat = self.states["climate.floor"] = state("off", hvac_modes=["off", "heat"], temperature=32.5)
+
+        async def service(domain, action, data, **kwargs):
+            if data["entity_id"] == "climate.rad":
+                raise FakeError("unreachable")
+            await self.apply_service(domain, action, data, **kwargs)
+
+        self.hass.services.async_call.side_effect = service
+        await self.c.async_tick()
+        self.assertEqual(thermostat.state, "heat")
+        self.assertEqual(thermostat.attributes["temperature"], 27)
+        self.assertIn("climate.rad", self.c.owned)
 
     async def test_restart_retains_floor_runtime_limit(self):
         from time import time

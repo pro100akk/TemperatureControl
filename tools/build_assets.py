@@ -58,6 +58,7 @@ LABELS = {
     "deadband": ("Heating/cooling start deviation (°C)", "Отклонение для начала нагрева/охлаждения (°C)"),
     "floor_deficit": ("Minimum floor-heating deficit (°C)", "Минимальный дефицит для включения пола (°C)"),
     "floor_delay_minutes": ("Delay before backup floor (minutes)", "Задержка резервного пола (минуты)"),
+    "floor_max_temperature": ("Floor temperature limit (°C)", "Предел температуры пола (°C)"),
     "floor_max_minutes": ("Maximum continuous floor request (minutes)", "Максимальное непрерывное включение пола (минуты)"),
     "ac_min_off_minutes": ("AC minimum off time (minutes)", "Минимальная пауза кондиционера (минуты)"),
     "night_fan_percent": ("Pre-sleep/night/before waking fan limit (%)", "Предел обдува перед сном, ночью и перед пробуждением (%)"),
@@ -167,7 +168,8 @@ def build_translations():
     sensors = [k for k in LABELS if k.endswith("_entity") and k not in (
         "radiator_entity", "radiator_fan_entity", "floor_entity", "ac_entity")]
     devices = ["radiator_entity", "radiator_fan_entity", "floor_entity", "ac_entity"]
-    periods = [k for k in LABELS if k.endswith("_state") or k.endswith("_temperature") and k != "window_min_temperature"]
+    periods = [key for state in LABELS if state.endswith("_state")
+               for key in (state, state.removesuffix("_state") + "_temperature")]
     notifications = [k for k in LABELS if k.startswith(("notification", "notify_"))]
     debug = [k for k in LABELS if k.startswith("debug_")]
     policy = [k for k in LABELS if k not in sensors + devices + periods + notifications + debug + ["name"]]

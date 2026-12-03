@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import asdict
 from datetime import datetime, timedelta
 import logging
-from math import ceil, isfinite
+from math import ceil, floor, isfinite
 from time import monotonic, time
 
 from homeassistant.core import callback, Context
@@ -716,22 +716,29 @@ class ComfortCoordinator(DataUpdateCoordinator):
         target += compensation
         native = TemperatureConverter.convert(target, "°C", unit)
         low, high = state.attributes.get("min_temp"), state.attributes.get("max_temp")
-        if low is not None:
-            native = max(native, low)
-        if high is not None:
-            native = min(native, high)
         step = state.attributes.get("target_temp_step")
         if not isinstance(step, (int, float)) or isinstance(step, bool) or not isfinite(step) or step <= 0:
             # Heat-only TRVs may accept only whole degrees without advertising a
             # step. Do not repeatedly request unrepresentable half-degree values.
             step = 1.0 if temperature_only else 0.5
-        # Do not round a positive heat demand back down to the local reading.
-        native = (ceil(native / step - 1e-9) if local is not None
-                  else round(native / step)) * step
-        if low is not None:
-            native = max(native, low)
-        if high is not None:
-            native = min(native, high)
+        if key == "floor_entity":
+            # The thermostat closes its own loop on the floor probe.
+            limit = TemperatureConverter.convert(self.config["floor_max_temperature"], "°C", unit)
+            ceiling = min(limit, high) if high is not None else limit
+            origin = low if low is not None else 0
+            native = origin + floor((ceiling - origin) / step) * step
+            if low is not None and native < low:
+                self.issues.append("floor_entity: minimum setpoint exceeds floor limit")
+                await self._off(entity_id)
+                return False
+        else:
+            # Do not round a positive heat demand back down to the local reading.
+            native = (ceil(native / step - 1e-9) if local is not None
+                      else round(native / step)) * step
+            if low is not None:
+                native = max(native, low)
+            if high is not None:
+                native = min(native, high)
         if key == "radiator_entity":
             self.radiator_command = {"local_temperature": local,
                                      "compensation_available": local is not None,
@@ -747,12 +754,34 @@ class ComfortCoordinator(DataUpdateCoordinator):
             await self._persist()
         if desired == current:
             return True
-        if (self.last_commands.get(entity_id, (None, 0))[0] == desired
+        if ((key != "floor_entity" or current[1] == native)
+                and self.last_commands.get(entity_id, (None, 0))[0] == desired
                 and monotonic() - self.last_commands[entity_id][1] < 60):
             return True
         # Record ownership before actuation: a partially successful command needs cleanup.
         self.owned.add(entity_id)
         await self._persist()
+        if key == "floor_entity":
+            # Establish the bounded setpoint before enabling a thermostat that
+            # may have retained a higher manual setting while it was off.
+            if current[1] != native:
+                pending = ("floor_setpoint", native)
+                last, sent_at = self.last_commands.get(entity_id, (None, 0))
+                if last != pending or monotonic() - sent_at >= 60:
+                    if not await self._call(entity_id, "set_temperature", {"temperature": native}):
+                        await self._off(entity_id)
+                        return False
+                    self.last_commands[entity_id] = (pending, monotonic())
+                state = self.hass.states.get(entity_id)
+                if state is None or state.attributes.get("temperature") != native:
+                    self.issues.append("floor_entity: waiting for bounded setpoint confirmation")
+                    if state is not None and state.state != "off":
+                        await self._off(entity_id)
+                    return False
+            if state.state != mode and not await self._call(entity_id, "set_hvac_mode", {"hvac_mode": mode}):
+                return False
+            self.last_commands[entity_id] = (desired, monotonic())
+            return True
         if state.state != mode and not await self._call(entity_id, "set_hvac_mode", {"hvac_mode": mode}):
             return False
         success = await self._call(entity_id, "set_temperature", {"temperature": native})
@@ -822,7 +851,11 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 if self._temperature_only_radiator(entity_id, state) and entity_id not in self.owned:
                     self.owned.add(entity_id)
                     await self._persist()
-                released = await self._off(self.config[key]) and released
+                stopped = await self._off(self.config[key])
+                outage_reserve = (key == "radiator_entity" and d.floor
+                                  and self.inputs.heating_available is False)
+                if not stopped and not outage_reserve:
+                    released = False
         if not released:
             self.issues.append("interlock: failed to stop an appliance")
             await self._fan(0)
@@ -845,7 +878,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
                     await self._fan(0)
                     return False
         radiator_ok = await self._climate("radiator_entity", d.radiator, "heat", d.actuator_target or d.target)
-        floor_ok = await self._climate("floor_entity", d.floor, "heat", d.target)
+        floor_ok = await self._climate("floor_entity", d.floor, "heat", self.config["floor_max_temperature"])
         ac_ok = await self._climate("ac_entity", d.cooling, "cool", d.actuator_target or d.target)
         climate_ok = radiator_ok and floor_ok and ac_ok and len(self.issues) == issue_count
         # A failed valve adjustment does not make an already hot radiator cold.
