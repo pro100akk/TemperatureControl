@@ -17,18 +17,19 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import ACTUATOR_FIELDS, DEFAULTS, DOMAIN, SENSOR_FIELDS, EXHAUST_FIELDS, INFLUENCE_DEFAULTS, entity_ids
 from .engine import Engine, Inputs
-from .ventilation import speed_curve, interpolate
+from .ventilation import speed_curve, interpolate, supported_percentage
 from .notifications import ComfortNotifications
 from .debug_recorder import DebugRecorder, state_snapshot
 from .monitoring import CommandMonitor, QualityMetrics
 from .replay import checkpoint
 
 _LOGGER = logging.getLogger(__name__)
+WEATHER_TIMEOUT_SECONDS = 30
 
 
 class ComfortCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
-        super().__init__(hass, _LOGGER, name=DOMAIN)
+        super().__init__(hass, _LOGGER, name=DOMAIN, config_entry=entry)
         self.entry = entry
         # Options are a complete snapshot: omitted optional roles mean removal.
         self.config = DEFAULTS | dict(entry.options or entry.data)
@@ -43,7 +44,8 @@ class ComfortCoordinator(DataUpdateCoordinator):
         self.inputs = Inputs()
         self.decision = None
         self.lock = asyncio.Lock()
-        self.unsubs = []
+        self._tick_queued = False
+        self.prepared_platforms = set()
         self.owned = set()
         self.last_commands = {}
         self.failed_commands = {}
@@ -54,17 +56,20 @@ class ComfortCoordinator(DataUpdateCoordinator):
         self.radiator_heat_state = None
         self.notifications = ComfortNotifications(self)
         self.manual_hold = False
-        self.stopping = False
+        self.active = False
         self.exhaust_holds = set()
         self.exhaust_expected = {}
+        self.exhaust_duty_since = {}
         self.exhaust_contexts = []
         self.weather_rows = []
         self.weather_updated = None
-        self.weather_failed = False
+        self.weather_error = None
+        self._weather_task = None
         self.estimate_status = None
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
 
-    async def async_initialize(self):
+    async def async_restore(self):
+        """Restore persisted state without sending commands during entry setup."""
         self.debug.record("session_start", config={k: v for k, v in self.config.items()
                           if k not in ("name", "notification_service")})
         saved = await self.store.async_load() or {}
@@ -87,7 +92,6 @@ class ComfortCoordinator(DataUpdateCoordinator):
         if saved.get("floor_started_at") is not None:
             self.engine.floor_since = monotonic() - max(0, time() - saved["floor_started_at"])
             self.engine.deficit_since = monotonic() - self.config["floor_delay_minutes"] * 60
-        await self.async_tick()
 
     def _snapshot(self):
         return {
@@ -115,11 +119,22 @@ class ComfortCoordinator(DataUpdateCoordinator):
     @callback
     def start(self):
         watched = entity_ids(self.config, (*SENSOR_FIELDS, *ACTUATOR_FIELDS))
-        self.unsubs.append(async_track_state_change_event(self.hass, watched, self._changed))
-        self.unsubs.append(async_track_time_interval(self.hass, self.async_tick, timedelta(seconds=30)))
+        self.entry.async_on_unload(async_track_state_change_event(self.hass, watched, self._changed))
+        self.entry.async_on_unload(async_track_time_interval(self.hass, self._request_tick, timedelta(seconds=30)))
+        self.active = True
+        self._request_tick()
+
+    @callback
+    def _request_tick(self, _now=None):
+        if self._tick_queued or not self.active:
+            return
+        self._tick_queued = True
+        self.hass.async_create_task(self.async_tick(queued=True), eager_start=False)
 
     @callback
     def _changed(self, event):
+        if not self.active:
+            return
         new = event.data.get("new_state")
         old = event.data.get("old_state")
         entity = event.data["entity_id"]
@@ -147,6 +162,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
             else:
                 self.exhaust_holds.discard(entity)
             self.exhaust_expected.pop(entity, None)
+            self.exhaust_duty_since.pop(entity, None)
             self.last_commands.pop(entity, None)
             self._save()
         if (new and old and event.data["entity_id"] == self.config.get("ac_entity")
@@ -167,11 +183,11 @@ class ComfortCoordinator(DataUpdateCoordinator):
             if last:
                 matches = (new.state == "off" if last == ("off",) else
                            new.state == "on" and (last == ("on",) or
-                           new.attributes.get("percentage") == last[1]))
+                           self.commands.matches("set_percentage", {"percentage": last[1]}, new)))
                 if not matches:
                     self.last_commands.pop(entity, None)
         self._check_commands()
-        self.hass.async_create_task(self.async_tick())
+        self._request_tick()
 
     @staticmethod
     def _exhaust_signature(state):
@@ -194,7 +210,8 @@ class ComfortCoordinator(DataUpdateCoordinator):
                     self.exhaust_expected.pop(entity, None)
                     self.last_commands.pop(entity, None)
 
-    async def _weather(self):
+    @callback
+    def _request_weather(self):
         entity = self.config.get("weather_entity")
         if not entity:
             return
@@ -203,23 +220,38 @@ class ComfortCoordinator(DataUpdateCoordinator):
             # HA may load this integration before the weather platform.
             self.weather_rows = []
             self.weather_updated = None
+            self.weather_error = None
+            if self._weather_task is not None and not self._weather_task.done():
+                self._weather_task.cancel()
             return
-        now = monotonic()
-        interval = 60 if self.weather_failed else 1800
-        if self.weather_updated is not None and now - self.weather_updated < interval:
+        if self._weather_task is not None and not self._weather_task.done():
             return
-        self.weather_updated = now
-        self.weather_rows = []
+        interval = 60 if self.weather_error else 1800
+        if self.weather_updated is not None and monotonic() - self.weather_updated < interval:
+            return
+        self._weather_task = self.entry.async_create_background_task(
+            self.hass, self._fetch_weather(entity), "Apartment Comfort hourly forecast", eager_start=False)
+
+    async def _fetch_weather(self, entity):
         try:
-            response = await self.hass.services.async_call(
-                "weather", "get_forecasts", {"entity_id": entity, "type": "hourly"},
-                blocking=True, return_response=True)
-            self.weather_rows = (response or {}).get(entity, {}).get("forecast", [])
-            self.weather_failed = False
-        except (HomeAssistantError, ValueError, TypeError) as err:
-            self.weather_failed = True
-            self.debug.record("weather_error", error_type=type(err).__name__, error=str(err))
-            self.issues.append(f"weather forecast: {err}")
+            async with asyncio.timeout(WEATHER_TIMEOUT_SECONDS):
+                response = await self.hass.services.async_call(
+                    "weather", "get_forecasts", {"entity_id": entity, "type": "hourly"},
+                    blocking=True, return_response=True)
+            forecast = response[entity]["forecast"]
+            if not isinstance(forecast, list):
+                raise ValueError("invalid hourly forecast")
+            error = None
+        except Exception as err:
+            # Providers can surface their own transport exceptions. Apply the same retry interval.
+            forecast = []
+            error = str(err) or type(err).__name__
+            self.debug.record("weather_error", error_type=type(err).__name__, error=error)
+        if self.active and not asyncio.current_task().cancelling():
+            self.weather_rows = forecast
+            self.weather_error = error
+            self.weather_updated = monotonic()
+            self._request_tick()
 
     def _weather_inputs(self, data):
         weather = self._state("weather_entity", fresh=True)
@@ -234,7 +266,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 if temperature:
                     value = TemperatureConverter.convert(value, unit, "°C")
                 return value if isfinite(value) and (-60 <= value <= 60 if temperature else 0 <= value <= 100) else None
-            except (TypeError, ValueError):
+            except (HomeAssistantError, TypeError, ValueError):
                 return None
         current = number(attrs.get("temperature"), True)
         if data.outdoor_temperature is None:
@@ -246,6 +278,8 @@ class ComfortCoordinator(DataUpdateCoordinator):
         now = dt_util.utcnow()
         points = [(0.0, current)]
         for row in self.weather_rows:
+            if not isinstance(row, dict) or not isinstance(row.get("datetime"), str):
+                continue
             try:
                 stamp = datetime.fromisoformat(row["datetime"].replace("Z", "+00:00"))
                 seconds = (stamp - now).total_seconds()
@@ -270,8 +304,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
             self.issues.append(f"{key}: unavailable")
             return None
         if fresh:
-            reported = getattr(state, "last_reported", state.last_updated)
-            if (dt_util.utcnow() - reported).total_seconds() > self.config["stale_minutes"] * 60:
+            if (dt_util.utcnow() - state.last_reported).total_seconds() > self.config["stale_minutes"] * 60:
                 self.issues.append(f"{key}: stale")
                 return None
         return state
@@ -348,21 +381,34 @@ class ComfortCoordinator(DataUpdateCoordinator):
             computer_power=self._number("computer_power_entity", "power"),
             shower_exhaust=self._bool("shower_exhaust_entity"),
             kitchen_exhaust=self._bool("kitchen_exhaust_entity"),
+            shower_airflow=self._exhaust_airflow("shower_exhaust_entity"),
+            kitchen_airflow=self._exhaust_airflow("kitchen_exhaust_entity"),
         )
         data.radiator_heating = self._radiator_heating(data)
-        exhaust = self._state("kitchen_exhaust_entity")
-        if exhaust and exhaust.state == "off":
-            data.kitchen_airflow = 0
-        elif exhaust and exhaust.state == "on":
-            command = exhaust.attributes.get("percentage")
-            if exhaust.attributes.get("brightness") is not None:
-                command = exhaust.attributes["brightness"] * 100 / 255
-            try:
-                data.kitchen_airflow = interpolate(float(command), speed_curve(self.config["kitchen_speed_curve"])) if command is not None else 100
-            except (TypeError, ValueError):
-                data.kitchen_airflow = None
         self._weather_inputs(data)
         return data
+
+    def _exhaust_airflow(self, key):
+        entity = self.config.get(key)
+        exhaust = self.hass.states.get(entity) if entity else None
+        if exhaust is None or exhaust.state not in ("on", "off"):
+            return None
+        if exhaust.state == "off":
+            return 0
+        try:
+            command = exhaust.attributes.get("percentage")
+            if exhaust.attributes.get("brightness") is not None:
+                command = float(exhaust.attributes["brightness"]) * 100 / 255
+            if command is None:
+                return 100
+            command = float(command)
+            if not isfinite(command):
+                return None
+            if key == "kitchen_exhaust_entity":
+                return interpolate(command, speed_curve(self.config["kitchen_speed_curve"]))
+            return max(0, min(100, command))
+        except (TypeError, ValueError):
+            return None
 
     @property
     def radiator_heat_source(self):
@@ -382,22 +428,27 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 self.radiator_heat_state = False
         return self.radiator_heat_state
 
-    async def async_tick(self, _now=None):
+    async def async_tick(self, _now=None, *, queued=False):
         try:
-            await self._async_tick()
+            await self._async_tick(queued)
         except Exception as err:
             self.debug.record("cycle_error", error_type=type(err).__name__, error=str(err))
             raise
 
-    async def _async_tick(self):
+    async def _async_tick(self, queued):
         async with self.lock:
-            if self.stopping:
+            if queued:
+                # Events during service I/O can request one pass over the newest states.
+                self._tick_queued = False
+            if not self.active:
                 return
             self.issues = []
             self._check_commands()
             self.radiator_command = {}
             self._check_exhaust_overrides()
-            await self._weather()
+            self._request_weather()
+            if self.weather_error:
+                self.issues.append(f"weather forecast: {self.weather_error}")
             self.inputs = self._read()
             for entity in entity_ids(self.config, (*ACTUATOR_FIELDS, *EXHAUST_FIELDS)):
                 self.quality.device(entity, self.hass.states.get(entity))
@@ -416,17 +467,28 @@ class ComfortCoordinator(DataUpdateCoordinator):
             self.decision = self.engine.evaluate(
                 self.inputs, now, self.mode, self.override, predicted_temperature=predicted)
             if self.config["control_enabled"] and not self.manual_hold:
+                protect_room = self.decision.airing_stage in ("limited", "paused")
+                if protect_room:
+                    await self._apply_exhaust()
                 climate_ok = await self._apply()
                 if not climate_ok:
                     self.engine.pid.reset()
-                await self._exhaust("shower_exhaust_entity", 100 if self.decision.shower_requested else 0)
-                await self._exhaust("kitchen_exhaust_entity", self.decision.kitchen_airflow_percent)
-            elif not self.config["control_enabled"] and self.owned:
-                await self._release_all()
+                if not protect_room:
+                    await self._apply_exhaust()
+            elif not self.config["control_enabled"]:
+                self.exhaust_duty_since.clear()
+                if self.owned:
+                    await self._release_all()
             elif self.manual_hold:
                 # A manual climate pause must not leave externally started
                 # radiator fans heating the room without a managed heat request.
                 await self._fan(0)
+                exhaust_to_stop = set(self.exhaust_duty_since)
+                if self.decision.airing_stage != "normal":
+                    exhaust_to_stop.update(self.owned.intersection(entity_ids(self.config, EXHAUST_FIELDS)))
+                for entity in exhaust_to_stop:
+                    if await self._off(entity):
+                        self.exhaust_duty_since.pop(entity, None)
             # A rejected request cannot consume the floor's runtime allowance.
             # Ownership starts before the first service call, so ambiguous or
             # partially successful starts still count towards the safety limit.
@@ -443,7 +505,10 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 predicted, self.config["forecast_minutes"],
                 (self.mode, self.decision.target, self.inputs.window, self.inputs.radiator_heating,
                  self.inputs.floor_heating, self.inputs.ac_cooling, self.inputs.radiator_fan,
-                 self.inputs.cooking, self.inputs.kitchen_airflow, self.inputs.shower_exhaust))
+                 self.inputs.cooking, self.inputs.kitchen_airflow, self.inputs.shower_exhaust, self.inputs.shower_airflow),
+                window=self.inputs.window if self.config.get("window_entity") else None,
+                ventilating=(self.config["control_enabled"] and not self.manual_hold
+                             and self.decision.status == "ventilating"))
             await self.notifications.async_update(now)
             self._save()
             self.async_set_updated_data(asdict(self.decision))
@@ -510,6 +575,8 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 or self.inputs.shower_exhaust or self.inputs.cooking or self.inputs.weather_condition):
             regime += f"|w={self.inputs.window}|k={round((self.inputs.kitchen_airflow or 0)/10)}"
             regime += f"|s={self.inputs.shower_exhaust}"
+            if self.inputs.shower_exhaust and self.inputs.shower_airflow not in (None, 100):
+                regime += f"|shower_flow={round(self.inputs.shower_airflow / 10)}"
             regime += f"|cook={self.inputs.cooking}|weather={self.inputs.weather_condition}"
         return regime
 
@@ -533,7 +600,9 @@ class ComfortCoordinator(DataUpdateCoordinator):
             return "no_heat_demand"
         if self.decision.fan_percent:
             fans = self.fan_details
-            if all(fan["owned"] and fan["state"] == "on" for fan in fans):
+            if fans and all(fan["target_percentage"] == 0 and fan["state"] == "off" for fan in fans):
+                return "speed_limit_zero"
+            if fans and all(fan["at_target"] for fan in fans):
                 return "on"
             return "waiting_or_blocked"
         return self.decision.fan_reason
@@ -545,10 +614,16 @@ class ComfortCoordinator(DataUpdateCoordinator):
         for index, entity in enumerate(entity_ids(self.config, ("radiator_fan_entity",)), 1):
             state = self.hass.states.get(entity)
             owned = entity in self.owned
+            target = self.decision.fan_percent if self.decision else 0
+            variable = entity.startswith("fan.")
+            if state and variable:
+                target = self._fan_target(entity, state, target)
             result.append({
                 "index": index,
                 "state": state.state if state else "unavailable",
                 "percentage": state.attributes.get("percentage") if state else None,
+                "target_percentage": target if state and variable and self.decision else None,
+                "at_target": self._fan_at_target(entity, state, target),
                 "owned": owned,
                 "externally_active": bool(state and state.state == "on" and not owned),
             })
@@ -562,11 +637,12 @@ class ComfortCoordinator(DataUpdateCoordinator):
         started = monotonic()
         payload = data or {}
         failed = self.failed_commands.get(entity_id)
-        if failed and failed[:2] == (service, payload) and started - failed[2] < 60:
+        # A changed request (especially shutdown) must not inherit a retry delay.
+        if failed and failed[:2] != (service, payload):
+            failed = None
+        if failed and started - failed[2] < failed[3]:
             self.issues.append(f"{entity_id}: command retry delayed after service failure")
             return False
-        # A changed request (especially shutdown) must not inherit a retry delay.
-        self.failed_commands.pop(entity_id, None)
         command_id = self.commands.begin(entity_id, service, data or {}, started)
         self.debug.record("command_start", command_id=command_id,
                           entity_id=entity_id, service=service, payload=data or {})
@@ -579,22 +655,27 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 kwargs["context"] = context
             await self.hass.services.async_call(entity_id.split(".")[0], service,
                                                 {"entity_id": entity_id, **(data or {})}, blocking=True, **kwargs)
+            self.failed_commands.pop(entity_id, None)
             self.debug.record("command_result", entity_id=entity_id, service=service,
                               command_id=command_id, success=True,
                               duration_ms=round((monotonic() - started) * 1000, 2),
                               state=state_snapshot(self.hass.states.get(entity_id)))
             self._check_commands()
             return True
-        except (HomeAssistantError, ValueError) as err:
-            self.failed_commands[entity_id] = (service, dict(payload), monotonic())
+        except (HomeAssistantError, TimeoutError, ValueError) as err:
+            next_delay = min(failed[3] * 2, 900) if failed else 60
+            self.failed_commands[entity_id] = (service, dict(payload), monotonic(), next_delay)
             result = self.commands.failed(entity_id, service, monotonic())
             if result:
                 self.debug.record("command_confirmation", **result)
             self.debug.record("command_result", entity_id=entity_id, service=service,
                               command_id=command_id, success=False, error_type=type(err).__name__, error=str(err),
+                              payload=payload, state=state_snapshot(self.hass.states.get(entity_id)),
+                              delivery_failed="ZIGBEE_DELIVERY_FAILED" in str(err).upper(),
                               duration_ms=round((monotonic() - started) * 1000, 2))
-            self.issues.append(f"{entity_id}: {err}")
-            _LOGGER.warning("Command %s failed for %s: %s", service, entity_id, err)
+            detail = str(err) or type(err).__name__
+            self.issues.append(f"{entity_id}: {detail}")
+            _LOGGER.warning("Command %s failed for %s: %s", service, entity_id, detail)
             return False
 
     def _temperature_only_radiator(self, entity_id, state):
@@ -802,11 +883,36 @@ class ComfortCoordinator(DataUpdateCoordinator):
         for entity in dict.fromkeys(entity_ids(self.config, ("radiator_fan_entity",))):
             await self._fan_device(entity, percent)
 
+    def _fan_limit(self):
+        night = self.inputs.period in (self.config["night_state"], self.config["pre_sleep_state"],
+                                       self.config["pre_wake_state"])
+        return self.config["night_fan_percent"] if night else self.config["max_fan_percent"]
+
+    def _fan_target(self, entity, state, requested):
+        failed = self.failed_commands.get(entity)
+        last, _ = self.last_commands.get(entity, (None, 0))
+        previous = state.attributes.get("percentage") if state.state == "on" else None
+        if failed and failed[0] == "set_percentage":
+            previous = failed[1].get("percentage")
+        elif last and last[0] == "percentage":
+            previous = last[1]
+        return supported_percentage(requested, self._fan_limit(), state.attributes.get("percentage_step"), previous)
+
+    def _fan_at_target(self, entity, state, target):
+        if not target:
+            return bool(state and state.state == "off")
+        if state is None or state.state != "on" or entity not in self.owned:
+            return False
+        if not entity.startswith("fan."):
+            return True
+        return (self.commands.matches("set_percentage", {"percentage": target}, state)
+                and state.attributes["percentage"] <= self._fan_limit())
+
     async def _fan_device(self, entity_id, percent):
         if not entity_id or entity_id not in entity_ids(self.config, ("radiator_fan_entity",)):
             return
         exclusive = (self.config["control_enabled"] and self.mode != "off"
-                     and not self.stopping)
+                     and self.active)
         if not exclusive:
             # Release previously owned fans once; never adopt external devices
             # while disabled or unloading.
@@ -816,21 +922,27 @@ class ComfortCoordinator(DataUpdateCoordinator):
         state = self._state("radiator_fan_entity", entity_id=entity_id)
         if state is None:
             return
+        relay = entity_id.split(".")[0] in ("switch", "light")
+        if not relay:
+            percent = self._fan_target(entity_id, state, percent)
         if entity_id not in self.owned:
+            if not percent and state.state == "off":
+                return
             self.owned.add(entity_id)
-            await self._persist()
+            try:
+                await self._persist()
+            except BaseException:
+                self.owned.discard(entity_id)
+                raise
         if not percent:
             await self._off(entity_id)
             return
-        relay = entity_id.split(".")[0] in ("switch", "light")
-        if state.state == "on" and (relay or state.attributes.get("percentage") == percent):
+        if self._fan_at_target(entity_id, state, percent):
             return
         desired = ("on",) if relay else ("percentage", percent)
         if (self.last_commands.get(entity_id, (None, 0))[0] == desired
                 and monotonic() - self.last_commands[entity_id][1] < 60):
             return
-        self.owned.add(entity_id)
-        await self._persist()
         # A relay only supports on/off; a positive speed request means on.
         success = (await self._call(entity_id, "turn_on") if relay else
                    await self._call(entity_id, "set_percentage", {"percentage": percent}))
@@ -891,53 +1003,88 @@ class ComfortCoordinator(DataUpdateCoordinator):
     async def _persist(self):
         await self.store.async_save(self._snapshot())
 
+    async def _apply_exhaust(self):
+        await self._exhaust("shower_exhaust_entity", self.decision.shower_airflow_percent)
+        await self._exhaust("kitchen_exhaust_entity", self.decision.kitchen_airflow_percent)
+
+    def _exhaust_output(self, key, entity, state, airflow):
+        """Return the service, motor setting and fraction of a five-minute cycle."""
+        kitchen = key == "kitchen_exhaust_entity"
+        quiet = kitchen and self.inputs.period in (self.config["night_state"], self.config["pre_sleep_state"],
+                                                   self.config["pre_wake_state"]) and airflow < 100
+        limited = bool(self.decision and self.decision.airing_stage == "limited" and airflow < 100)
+        variable = entity.startswith("fan.") and bool(state.attributes.get("supported_features", 0) & 1)
+        dimmer = entity.startswith("light.") and any(
+            mode not in ("onoff", "unknown") for mode in state.attributes.get("supported_color_modes", []))
+        if not (variable or dimmer):
+            duty = 0 if quiet else (airflow / 100 if limited else 1)
+            return "turn_on", {}, duty
+
+        curve = speed_curve(self.config["kitchen_speed_curve"]) if kitchen else [(0, 0), (100, 100)]
+        motor = interpolate(airflow, curve, inverse=True)
+        duty = 1.0
+        if limited or quiet:
+            maximum = floor(motor)
+            step = state.attributes.get("percentage_step") if variable else 1
+            command = supported_percentage(maximum, maximum, step)
+            if not command:
+                # Even the lowest speed exceeds the cap. A quiet kitchen stays off.
+                command = supported_percentage(1, 100, step)
+                duty = 0 if quiet else min(1.0, airflow / interpolate(command, curve))
+        else:
+            command = round(motor)
+        if variable:
+            return "set_percentage", {"percentage": command}, duty
+        return "turn_on", {"brightness_pct": command}, duty
+
     async def _exhaust(self, key, airflow):
         entity = self.config.get(key)
         if not entity:
             return
         state = self._state(key)
         if state is None:
+            self.exhaust_duty_since.pop(entity, None)
             return
         if state.state == "off":
             self.exhaust_holds.discard(entity)
         if entity in self.exhaust_holds:
+            self.exhaust_duty_since.pop(entity, None)
             return
         if key == "kitchen_exhaust_entity" and self.inputs.window is not True:
             airflow = 0
         if not airflow:
+            self.exhaust_duty_since.pop(entity, None)
             await self._off(entity)
             if entity not in self.owned:
                 self.exhaust_expected.pop(entity, None)
             return
         if entity not in self.owned and state.state != "off":
+            self.exhaust_duty_since.pop(entity, None)
             return
-        command = round(interpolate(airflow, speed_curve(self.config["kitchen_speed_curve"]), True)) if key == "kitchen_exhaust_entity" else 100
-        domain = entity.split(".")[0]
-        dimmer = domain == "light" and any(mode not in ("onoff", "unknown") for mode in state.attributes.get("supported_color_modes", []))
-        variable = domain == "fan" and bool(state.attributes.get("supported_features", 0) & 1)
-        # A relay cannot meet a reduced nighttime airflow limit.
-        night = self.inputs.period in (self.config["night_state"], self.config["pre_sleep_state"], self.config["pre_wake_state"])
-        if key == "kitchen_exhaust_entity" and night and airflow < 100 and not (dimmer or variable):
+        service, payload, duty = self._exhaust_output(key, entity, state, airflow)
+        if 0 < duty < 1:
+            now = monotonic()
+            started = self.exhaust_duty_since.setdefault(entity, now)
+            if (now - started) % 300 >= 300 * duty:
+                await self._off(entity)
+                return
+        else:
+            self.exhaust_duty_since.pop(entity, None)
+        if not duty:
             await self._off(entity)
-            self.exhaust_expected.pop(entity, None)
             return
-        service, payload = ("turn_on", {})
-        if dimmer:
-            payload = {"brightness_pct": command}
-        elif variable:
-            service, payload = "set_percentage", {"percentage": command}
-        desired = (service, command if dimmer or variable else 100)
+        desired = (service, payload)
         last, sent_at = self.last_commands.get(entity, (None, 0))
         if last == desired and entity in self.owned:
-            matches = state.state == "on"
-            if dimmer:
-                matches = matches and abs(state.attributes.get("brightness", 0) * 100 / 255 - command) <= 1
-            elif variable:
-                matches = matches and state.attributes.get("percentage") == command
-            if matches or monotonic() - sent_at < 60:
+            if self.commands.matches(service, payload, state) or monotonic() - sent_at < 60:
                 return
-        self.owned.add(entity)
-        await self._persist()
+        if entity not in self.owned:
+            self.owned.add(entity)
+            try:
+                await self._persist()
+            except BaseException:
+                self.owned.discard(entity)
+                raise
         if await self._call(entity, service, payload):
             self.last_commands[entity] = (desired, monotonic())
             state = self.hass.states.get(entity)
@@ -972,12 +1119,13 @@ class ComfortCoordinator(DataUpdateCoordinator):
         async with self.lock:
             if not await self._release_all():
                 self.debug.record("stop_blocked", issues=list(self.issues))
+                await self._persist()
+                _LOGGER.warning("Unload postponed until shutdown is confirmed for %s",
+                                ", ".join(sorted(self.owned)))
                 return False
-            self.stopping = True
-            for unsub in self.unsubs:
-                unsub()
-            self.unsubs.clear()
+            self.active = False
+            if self._weather_task is not None and not self._weather_task.done():
+                self._weather_task.cancel()
             await self._persist()
             self.debug.record("session_stop")
-            await self.debug.async_close()
             return True

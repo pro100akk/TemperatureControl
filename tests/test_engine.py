@@ -72,7 +72,7 @@ class PolicyTests(unittest.TestCase):
         d = self.evaluate(window=True, radiator_temperature=40, co2=1500)
         self.assertTrue(d.radiator)
         self.assertGreater(d.fan_percent, 0)
-        self.assertEqual(d.recommendation, "keep_window_open")
+        self.assertEqual(d.recommendation, "close_window_cold_air_quality_unresolved")
         self.assertFalse(self.evaluate(window=True, mode="cool", temperature=25).cooling)
         self.assertEqual(self.evaluate(window=None).status, "blocked")
         self.assertFalse(self.evaluate(window=True, mode="off").radiator)
@@ -206,11 +206,11 @@ class PolicyTests(unittest.TestCase):
     def test_off_retains_air_advice(self):
         d = self.evaluate(mode="off", co2=1500)
         self.assertFalse(d.radiator or d.floor or d.cooling)
-        self.assertEqual(d.recommendation, "open_window")
+        self.assertEqual(d.recommendation, "open_window_briefly")
 
     def test_co2_latch_and_clear(self):
-        self.assertEqual(self.evaluate(co2=1200).recommendation, "open_window")
-        self.assertEqual(self.evaluate(co2=900).recommendation, "open_window")
+        self.assertEqual(self.evaluate(temperature=22, co2=1200).recommendation, "open_window")
+        self.assertEqual(self.evaluate(temperature=22, co2=900).recommendation, "open_window")
         self.assertEqual(self.evaluate(co2=700).recommendation, "none")
 
     def test_missing_co2_does_not_clear_previous_alarm(self):
@@ -218,11 +218,11 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("co2", self.evaluate(co2=None, window=True).ventilation_reasons)
 
     def test_close_only_after_air_clears(self):
-        d = self.evaluate(window=True, co2=600, cooking=False)
+        d = self.evaluate(window=True, temperature=22, co2=600, cooking=False)
         self.assertEqual(d.recommendation, "close_window")
 
     def test_unknown_air_requires_check(self):
-        self.assertEqual(self.evaluate(window=True).recommendation, "check_air_quality_before_closing")
+        self.assertEqual(self.evaluate(window=True, temperature=22).recommendation, "check_air_quality_before_closing")
 
     def test_cold_room_with_high_co2_reports_both(self):
         d = self.evaluate(window=True, temperature=17, co2=1500)

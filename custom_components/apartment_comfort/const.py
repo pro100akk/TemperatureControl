@@ -48,6 +48,8 @@ DEFAULTS = {
     "kitchen_speed_curve": "0:0,25:10,50:35,75:65,100:100",
     "shower_high": 70, "shower_clear": 62,
     "cooling_margin": 1.0, "window_min_temperature": 18.0,
+    "airing_max_drop": 1.0, "airing_airflow_limit": 20,
+    "airing_radiator_boost": 1.0, "airing_fan_boost": 15,
 }
 SENSOR_FIELDS = {
     "weather_entity": ["weather"],

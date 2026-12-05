@@ -52,6 +52,17 @@ class CommandTests(unittest.TestCase):
 
 
 class QualityTests(unittest.TestCase):
+    def test_time_in_band_by_window_excludes_transitions_gaps_and_manual_time(self):
+        q = QualityMetrics()
+        for now, temp, window, active in ((0, 22.3, False, True), (60, 21, False, True),
+                                          (120, 21, False, True), (150, 21, True, False),
+                                          (210, 22, True, False), (240, 22, None, False),
+                                          (300, 22, False, False), (600, 22, False, True)):
+            q.observe(now, temp, 22, .3, active, None, 5, (), window=window, ventilating=window is True)
+        rows = q.snapshot()["by_window"]
+        self.assertEqual(rows["closed"], {"observed_minutes": 2, "in_band_minutes": 1, "in_band_percent": 50})
+        self.assertEqual(rows["open"], {"observed_minutes": 1, "in_band_minutes": 0, "in_band_percent": 0})
+
     def test_time_weighting_gaps_and_inactive_control(self):
         quality = QualityMetrics()
         for now, temperature, active in ((0, 24, True), (1, 24, True), (60, 22, True),

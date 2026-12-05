@@ -1,5 +1,24 @@
 """Calibrated command/airflow mapping; airflow is not electrical power."""
 
+from math import isfinite
+
+
+def supported_percentage(requested, maximum, step, previous=None):
+    """Choose an available HA fan speed under the cap, with a 5-point deadband."""
+    if requested <= 0 or maximum <= 0:
+        return 0
+    valid_step = isinstance(step, (int, float)) and isfinite(step) and 1 <= step <= 100
+    count = round(100 / step) if valid_step else 100
+    levels = [i * 100 // count for i in range(1, count + 1) if i * 100 // count <= maximum]
+    if not levels:
+        return 0
+    chosen = min(levels, key=lambda value: abs(value - requested))
+    if previous in levels:
+        # A one-point change around the midpoint must not alternate two coarse speeds.
+        if abs(chosen - previous) < 5 or abs(requested - previous) < abs(requested - chosen) + 5:
+            return int(previous)
+    return chosen
+
 
 def speed_curve(value):
     points = [tuple(float(v.strip()) for v in item.split(":")) for item in value.split(",")]

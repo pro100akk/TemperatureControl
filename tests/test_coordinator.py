@@ -57,7 +57,8 @@ class Converter:
 
 module("homeassistant")
 module("homeassistant.core", callback=lambda f: f, Context=lambda: SimpleNamespace(id="integration-context"))
-module("homeassistant.exceptions", HomeAssistantError=FakeError)
+module("homeassistant.exceptions", HomeAssistantError=FakeError, ConfigEntryError=FakeError,
+       ConfigEntryNotReady=type("ConfigEntryNotReady", (FakeError,), {}))
 module("homeassistant.helpers")
 module("homeassistant.helpers.event", async_track_state_change_event=lambda *a: lambda: None,
        async_track_time_interval=lambda *a: lambda: None)
@@ -75,33 +76,22 @@ def state(value, **attrs):
                            last_reported=datetime.now(timezone.utc))
 
 
-class AdapterTests(unittest.TestCase):
-    async def test_weather_waits_for_entity_then_fetches_without_half_hour_delay(self):
-        self.c.config["weather_entity"] = "weather.home"
-        self.hass.services.async_call.side_effect = None
-        self.hass.services.async_call.return_value = {"weather.home": {"forecast": [{"temperature": 2}]}}
-        for value in (None, "unknown", "unavailable"):
-            if value is not None:
-                self.states["weather.home"] = state(value)
-            await self.c._weather()
-        self.hass.services.async_call.assert_not_awaited()
-        self.states["weather.home"] = state("sunny")
-        await self.c._weather()
-        self.assertEqual(self.c.weather_rows, [{"temperature": 2}])
-        await self.c._weather()
-        self.assertEqual(self.hass.services.async_call.await_count, 1)
+def running_coordinator(hass, entry):
+    """Coordinator for tests exercising a zone after platform setup."""
+    coordinator = ComfortCoordinator(hass, entry)
+    coordinator.active = True
+    return coordinator
 
-    async def test_weather_failure_retries_after_one_minute_then_uses_normal_interval(self):
+
+class AdapterTests(unittest.TestCase):
+    async def test_broken_forecast_row_does_not_hide_valid_forecast(self):
         self.c.config["weather_entity"] = "weather.home"
-        self.states["weather.home"] = state("sunny")
-        self.hass.services.async_call.side_effect = [FakeError("not loaded"),
-            {"weather.home": {"forecast": [{"temperature": 3}]}}]
-        for now, count in ((1000, 1), (1059, 1), (1060, 2), (1120, 2)):
-            with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=now):
-                await self.c._weather()
-            self.assertEqual(self.hass.services.async_call.await_count, count)
-        self.assertEqual(self.c.weather_rows, [{"temperature": 3}])
-        self.assertFalse(self.c.weather_failed)
+        self.states["weather.home"] = state("sunny", temperature=2)
+        now = datetime.now(timezone.utc)
+        self.c.weather_rows = [None, {"datetime": None},
+                               {"datetime": (now + timedelta(hours=1)).isoformat(), "temperature": 6}]
+        with patch.object(dt_module, "utcnow", return_value=now):
+            self.assertAlmostEqual(self.c._read().weather_temperature_delta, 2)
 
     async def test_heat_only_missing_step_uses_confirmable_whole_degrees(self):
         self.temperature_only_radiator(current_temperature=27)
@@ -141,6 +131,9 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.c.commands.stats["climate.rad"]["service_errors"], 1)
         with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=160):
             self.assertFalse(await self.c._call("climate.rad", "set_temperature", {"temperature": 29}))
+        with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=279):
+            self.assertFalse(await self.c._call("climate.rad", "set_temperature", {"temperature": 29}))
+            self.assertEqual(self.hass.services.async_call.await_count, 2)
             self.hass.services.async_call.side_effect = self.apply_service
             self.assertTrue(await self.c._off("climate.rad"))
         self.assertEqual(self.hass.services.async_call.await_count, 3)
@@ -221,6 +214,14 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result.args, ("command_result",))
         self.assertFalse(result.kwargs["success"])
         self.assertEqual(result.kwargs["error"], "unreachable")
+        self.assertFalse(result.kwargs["delivery_failed"])
+        self.hass.services.async_call.side_effect = FakeError("ZIGBEE_DELIVERY_FAILED: 3074")
+        self.states["climate.rad"].attributes["temperature"] = 22
+        self.assertFalse(await self.c._call("climate.rad", "set_temperature", {"temperature": 25}))
+        details = self.c.debug.record.call_args.kwargs
+        self.assertTrue(details["delivery_failed"])
+        self.assertEqual(details["payload"]["temperature"], 25)
+        self.assertEqual(details["state"]["attributes"]["temperature"], 22)
 
     def temperature_only_radiator(self, **attrs):
         self.states["climate.rad"] = state(
@@ -341,6 +342,33 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(all(self.states[e].state == "off" for e in fans))
         self.assertFalse(self.c.owned)
 
+    async def test_variable_fans_follow_real_steps_and_small_requests_do_not_chatter(self):
+        from custom_components.apartment_comfort.engine import Decision
+        self.c.config.update(control_enabled=True, radiator_fan_entity=["fan.fine", "fan.coarse"], night_fan_percent=32)
+        self.c.inputs.period = "day"
+        self.c.decision = Decision(22, "heating", "radiator_priority", fan_percent=50)
+        self.states["fan.fine"] = state("off", percentage_step=1)
+        self.states["fan.coarse"] = state("off", percentage_step=100/3)
+        await self.c._fan(50)
+        self.assertEqual([r["target_percentage"] for r in self.c.fan_details], [50, 66])
+        self.hass.services.async_call.reset_mock()
+        for request in (49, 50, 49, 51, 53, 54):
+            await self.c._fan(request)
+        self.hass.services.async_call.assert_not_awaited()
+        await self.c._fan(55)
+        self.assertEqual(self.hass.services.async_call.await_count, 1)
+        self.assertEqual(self.states["fan.fine"].attributes["percentage"], 55)
+        self.c.inputs.period = "night"
+        await self.c._fan(32)
+        self.assertEqual(self.states["fan.fine"].attributes["percentage"], 32)
+        self.assertEqual(self.states["fan.coarse"].state, "off")
+        self.assertEqual(self.c.fan_status, "on")
+        self.c.config["night_fan_percent"] = 31
+        await self.c._fan(31)
+        self.assertEqual(self.states["fan.fine"].attributes["percentage"], 31)
+        await self.c._fan(0)
+        self.assertEqual(self.states["fan.fine"].state, "off")
+
     async def test_unavailable_fan_does_not_block_other_fans(self):
         self.c.config["control_enabled"] = True
         self.c.config["radiator_fan_entity"] = ["fan.missing", "switch.good", "switch.external"]
@@ -361,11 +389,15 @@ class AdapterTests(unittest.TestCase):
             self.states[entity] = state("on")
         restored = ComfortCoordinator(self.hass, self.entry)
         restored.store.data = {"owned": fans}
-        await restored.async_initialize()
-        self.assertTrue(all(self.states[e].state == "off" for e in fans))
+        await restored.async_restore()
+        self.assertTrue(all(self.states[e].state == "on" for e in fans))
         with patch("custom_components.apartment_comfort.coordinator.async_track_state_change_event") as track:
-            restored.start()
+            with patch.object(restored, "_request_tick") as request:
+                restored.start()
+                request.assert_called_once()
             self.assertTrue(set(fans) <= set(track.call_args.args[1]))
+        await restored.async_tick()
+        self.assertTrue(all(self.states[e].state == "off" for e in fans))
 
     async def test_pipe_mode_starts_and_stops_relay_from_actual_heating(self):
         self.c.config.update(control_enabled=True, fan_temperature_source="pipe",
@@ -444,6 +476,37 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(all(self.states[e].state == "off" for e in ("fan.first", "fan.second")))
         self.assertFalse(self.c.owned)
 
+    async def test_fan_persists_ownership_once_before_actuation(self):
+        self.c.config.update(control_enabled=True, radiator_fan_entity="fan.rad")
+        self.states["fan.rad"] = state("off", percentage=0)
+        with patch.object(self.c.store, "async_save", wraps=self.c.store.async_save) as save:
+            await self.c._fan(0)
+            save.assert_not_awaited()
+            save.side_effect = OSError("disk full")
+            with self.assertRaises(OSError):
+                await self.c._fan(40)
+            self.assertNotIn("fan.rad", self.c.owned)
+            self.hass.services.async_call.assert_not_awaited()
+            save.side_effect = None
+            save.reset_mock()
+            await self.c._fan(40)
+            await self.c._fan(60)
+            save.assert_awaited_once()
+            self.assertEqual(save.await_args.args[0]["owned"], ["fan.rad"])
+
+    async def test_device_timeout_delays_repeat_and_allows_shutdown(self):
+        self.c.config.update(control_enabled=True, radiator_fan_entity="fan.rad")
+        self.states["fan.rad"] = state("on", percentage=20)
+        self.hass.services.async_call.side_effect = TimeoutError()
+        await self.c._fan(40)
+        await self.c._fan(40)
+        self.assertIn("fan.rad: TimeoutError", self.c.issues)
+        self.hass.services.async_call.assert_awaited_once()
+        self.hass.services.async_call.side_effect = self.apply_service
+        await self.c._fan(0)
+        self.assertEqual(self.states["fan.rad"].state, "off")
+        self.assertNotIn("fan.rad", self.c.owned)
+
     async def test_fan_changes_restore_output_without_manual_hold_or_throttle(self):
         self.c.config.update(control_enabled=True, radiator_fan_entity="fan.rad")
         self.states["fan.rad"] = state("off", percentage=0)
@@ -453,7 +516,7 @@ class AdapterTests(unittest.TestCase):
             new = state(value, percentage=percentage)
             new.context = SimpleNamespace(id="external", parent_id=None, user_id=user)
             self.states["fan.rad"] = new
-            with patch.object(self.hass, "async_create_task", side_effect=lambda coro: coro.close()):
+            with patch.object(self.hass, "async_create_task", side_effect=lambda coro, **kw: coro.close()):
                 self.c._changed(SimpleNamespace(data={"entity_id": "fan.rad", "old_state": old, "new_state": new}))
             self.assertFalse(self.c.manual_hold)
             await self.c._fan(40)
@@ -490,13 +553,15 @@ class AdapterTests(unittest.TestCase):
         self.states["sensor.room"].state = "25"
         self.states["fan.rad"] = state("on", percentage=20)
         restored = ComfortCoordinator(self.hass, self.entry)
-        await restored.async_initialize()
+        await restored.async_restore()
+        restored.active = True
+        await restored.async_tick()
         self.assertEqual(self.states["fan.rad"].state, "off")
 
     async def test_manual_climate_change_still_pauses_control(self):
         new = state("heat", temperature=24)
         new.context = SimpleNamespace(id="user-change", user_id="user", parent_id=None)
-        with patch.object(self.hass, "async_create_task", side_effect=lambda coro: coro.close()):
+        with patch.object(self.hass, "async_create_task", side_effect=lambda coro, **kw: coro.close()):
             self.c._changed(SimpleNamespace(data={"entity_id": "climate.rad",
                 "old_state": self.states["climate.rad"], "new_state": new}))
         self.assertTrue(self.c.manual_hold)
@@ -508,6 +573,7 @@ class AdapterTests(unittest.TestCase):
         with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=1000):
             await self.c._fan(40)
             await self.c._fan(40)
+            await self.c._fan(41)
         self.assertEqual(self.hass.services.async_call.await_count, 1)
 
     async def test_climate_pause_keeps_only_radiator_fans_off(self):
@@ -536,7 +602,8 @@ class AdapterTests(unittest.TestCase):
         self.c.config["control_enabled"] = True
         self.states["sensor.room"].state = "25.5"
         self.states["climate.rad"].attributes.update(current_temperature=26, temperature=26)
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         await self.c.async_set_target(26)
         self.assertEqual(self.states["climate.rad"].attributes["temperature"], 26.5)
         self.assertEqual(self.c.radiator_command["compensation"], 0.5)
@@ -610,7 +677,7 @@ class AdapterTests(unittest.TestCase):
         saved = self.c._snapshot()
         restored = ComfortCoordinator(self.hass, self.entry)
         restored.store.data = saved
-        await restored.async_initialize()
+        await restored.async_restore()
         self.assertEqual(restored.engine.model.rates, saved["thermal_model"])
 
     async def test_pi_setpoint_reaches_appliance(self):
@@ -628,7 +695,7 @@ class AdapterTests(unittest.TestCase):
         self.entry.options = self.entry.data | {"radiator_entity": "climate.replacement"}
         restored = ComfortCoordinator(self.hass, self.entry)
         restored.store.data = saved
-        await restored.async_initialize()
+        await restored.async_restore()
         self.assertEqual(restored.engine.model.rates, {})
 
     def setUp(self):
@@ -642,13 +709,14 @@ class AdapterTests(unittest.TestCase):
             states=SimpleNamespace(get=self.states.get),
             services=SimpleNamespace(async_call=AsyncMock(side_effect=self.apply_service)),
             config=SimpleNamespace(units=SimpleNamespace(temperature_unit="°C")),
-            async_create_task=asyncio.create_task,
+            async_create_task=lambda coro, **kw: asyncio.create_task(coro),
         )
         self.entry = SimpleNamespace(entry_id="test", data={
             "temperature_entity": "sensor.room", "period_entity": "input_select.period",
             "radiator_entity": "climate.rad", "ac_entity": "climate.ac",
-        }, options={})
-        self.c = ComfortCoordinator(self.hass, self.entry)
+        }, options={}, async_on_unload=lambda callback: None,
+            async_create_background_task=lambda hass, coro, name, **kw: asyncio.create_task(coro))
+        self.c = running_coordinator(self.hass, self.entry)
 
     async def apply_service(self, domain, service, data, **kwargs):
         s = self.states.get(data["entity_id"])
@@ -716,19 +784,22 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.states["light.ventiliator"].state, "off")
 
     async def test_observation_never_issues_commands(self):
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         self.assertTrue(self.c.decision.radiator)
         self.hass.services.async_call.assert_not_awaited()
 
     async def test_enabled_control_uses_selected_radiator(self):
         self.c.config["control_enabled"] = True
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         self.assertEqual(self.states["climate.rad"].state, "heat")
         self.assertEqual(self.states["climate.rad"].attributes["temperature"], 22)
 
     async def test_missing_main_sensor_stops_owned_heat(self):
         self.c.config["control_enabled"] = True
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         self.states["sensor.room"].state = "unavailable"
         await self.c.async_tick()
         self.assertEqual(self.states["climate.rad"].state, "off")
@@ -737,14 +808,16 @@ class AdapterTests(unittest.TestCase):
     async def test_external_cooling_blocks_heat(self):
         self.c.config["control_enabled"] = True
         self.states["climate.ac"].state = "cool"
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         self.assertEqual(self.states["climate.rad"].state, "off")
         self.hass.services.async_call.assert_not_awaited()
 
     async def test_cannot_seize_active_external_radiator(self):
         self.c.config["control_enabled"] = True
         self.states["climate.rad"].state = "heat"
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         self.assertNotIn("climate.rad", self.c.owned)
         self.hass.services.async_call.assert_not_awaited()
 
@@ -773,7 +846,8 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("ac_entity: minimum off interval", self.c.issues)
 
     async def test_manual_override_expires_on_external_period_change(self):
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         await self.c.async_set_target(23)
         self.assertEqual(self.c.decision.target, 23)
         self.states["input_select.period"].state = "night"
@@ -809,16 +883,17 @@ class AdapterTests(unittest.TestCase):
 
     async def test_shutdown_releases_owned_devices(self):
         self.c.config["control_enabled"] = True
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         self.assertTrue(await self.c.async_stop())
         self.assertEqual(self.states["climate.rad"].state, "off")
-        self.assertTrue(self.c.stopping)
+        self.assertFalse(self.c.active)
 
     async def test_outage_reserve_starts_single_setpoint_floor_after_blocked_requests(self):
         self.entry.options = dict(self.entry.data, floor_entity="climate.floor", floor_enabled=True,
                                   floor_delay_minutes=0, floor_max_minutes=1, control_enabled=True,
                                   heating_available_entity="binary_sensor.heating")
-        self.c = ComfortCoordinator(self.hass, self.entry)
+        self.c = running_coordinator(self.hass, self.entry)
         self.states["binary_sensor.heating"] = state("off")
         floor = self.states["climate.floor"] = state("off", hvac_modes=["off", "heat_cool"])
         for now in (100, 200):
@@ -862,7 +937,7 @@ class AdapterTests(unittest.TestCase):
         self.entry.options = dict(self.entry.data, floor_entity="climate.floor", floor_enabled=True,
                                   heating_available_entity="binary_sensor.heating", floor_delay_minutes=0,
                                   control_enabled=True)
-        self.c = ComfortCoordinator(self.hass, self.entry)
+        self.c = running_coordinator(self.hass, self.entry)
         self.states["binary_sensor.heating"] = state("off")
         thermostat = self.states["climate.floor"] = state("off", hvac_modes=["off", "heat"], temperature=32.5)
 
@@ -882,15 +957,16 @@ class AdapterTests(unittest.TestCase):
         self.entry.options = self.entry.data | {"floor_entity": "climate.floor", "floor_enabled": True,
                                                 "heating_available_entity": "binary_sensor.heating"}
         self.states["binary_sensor.heating"] = state("off")
-        self.c = ComfortCoordinator(self.hass, self.entry)
+        self.c = running_coordinator(self.hass, self.entry)
         self.c.store.data = {"floor_started_at": time() - 4000}
-        await self.c.async_initialize()
+        await self.c.async_restore()
+        await self.c.async_tick()
         self.assertTrue(self.c.engine.floor_locked)
         self.assertFalse(self.c.decision.floor)
 
     async def test_removed_optional_binding_does_not_return_from_entry_data(self):
         self.entry.options = {key: value for key, value in self.entry.data.items() if key != "radiator_entity"}
-        self.c = ComfortCoordinator(self.hass, self.entry)
+        self.c = running_coordinator(self.hass, self.entry)
         self.assertNotIn("radiator_entity", self.c.config)
 
 
@@ -916,3 +992,177 @@ def immediate_coroutine_test(test):
 for _name, _test in list(vars(AdapterTests).items()):
     if _name.startswith("test_"):
         setattr(AdapterTests, _name, immediate_coroutine_test(_test))
+
+
+class TickSchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_event_bursts_during_a_slow_command_read_latest_state_once(self):
+        adapter = AdapterTests()
+        adapter.setUp()
+        c = adapter.c
+        c.config["control_enabled"] = True
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        tasks = []
+
+        def schedule(coro, *, eager_start):
+            self.assertFalse(eager_start)
+            tasks.append(asyncio.create_task(coro))
+            return tasks[-1]
+
+        async def service(domain, action, data, **kwargs):
+            started.set()
+            await resume.wait()
+            await adapter.apply_service(domain, action, data, **kwargs)
+
+        adapter.hass.async_create_task = schedule
+        adapter.hass.services.async_call.side_effect = service
+        event = SimpleNamespace(data={"entity_id": "sensor.room", "new_state": adapter.states["sensor.room"]})
+        for _ in range(50):
+            c._changed(event)
+        self.assertEqual(len(tasks), 1)
+        await asyncio.wait_for(started.wait(), 2)
+        try:
+            adapter.states["sensor.room"].state = "25"
+            for _ in range(50):
+                c._changed(event)
+                c._request_tick()  # Periodic callback shares the pending pass.
+            self.assertEqual(len(tasks), 2)
+        finally:
+            resume.set()
+            await asyncio.gather(*tasks)
+        self.assertEqual(c.inputs.temperature, 25)
+        self.assertEqual(adapter.states["climate.rad"].state, "off")
+        c._request_tick()
+        self.assertTrue(await c.async_stop())
+        await tasks[-1]
+        c._changed(event)
+        self.assertEqual(len(tasks), 3)
+
+
+class WeatherTests(unittest.IsolatedAsyncioTestCase):
+    setUp = AdapterTests.setUp
+    apply_service = AdapterTests.apply_service
+
+    async def refresh(self):
+        self.c._request_weather()
+        if self.c._weather_task is not None:
+            await self.c._weather_task
+
+    async def test_stalled_weather_allows_heat_shutdown_and_unload(self):
+        self.c.config.update(weather_entity="weather.home", control_enabled=True)
+        self.states["weather.home"] = state("sunny", temperature=3)
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def service(domain, action, data, **kwargs):
+            if domain != "weather":
+                return await self.apply_service(domain, action, data, **kwargs)
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        self.hass.services.async_call.side_effect = service
+        await asyncio.wait_for(self.c.async_tick(), 2)
+        await asyncio.wait_for(started.wait(), 2)
+        task = self.c._weather_task
+        self.assertEqual(self.states["climate.rad"].state, "heat")
+        await asyncio.wait_for(self.c.async_set_mode("off"), 2)
+        self.assertEqual(self.states["climate.rad"].state, "off")
+        self.assertIs(task, self.c._weather_task)
+        self.assertFalse(task.done())
+        self.assertTrue(await self.c.async_stop())
+        await asyncio.wait_for(cancelled.wait(), 2)
+        self.assertTrue(task.cancelled())
+
+    async def test_weather_timeout_uses_the_retry_delay(self):
+        self.c.config["weather_entity"] = "weather.home"
+        self.states["weather.home"] = state("sunny")
+
+        async def stalled(*args, **kwargs):
+            await asyncio.Future()
+
+        self.hass.services.async_call.side_effect = stalled
+        with patch("custom_components.apartment_comfort.coordinator.WEATHER_TIMEOUT_SECONDS", 0):
+            await self.refresh()
+        self.assertEqual(self.c.weather_error, "TimeoutError")
+        await self.refresh()
+        self.hass.services.async_call.assert_awaited_once()
+
+    async def test_unavailable_weather_discards_a_late_result(self):
+        self.c.config["weather_entity"] = "weather.home"
+        self.states["weather.home"] = state("sunny")
+        started = asyncio.Event()
+
+        async def late_response(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return {"weather.home": {"forecast": [{"temperature": -10}]}}
+
+        self.hass.services.async_call.side_effect = late_response
+        self.c._request_weather()
+        await asyncio.wait_for(started.wait(), 2)
+        self.states["weather.home"].state = "unavailable"
+        await self.refresh()
+        self.assertEqual(self.c.weather_rows, [])
+        self.assertIsNone(self.c.weather_updated)
+        self.states["weather.home"].state = "sunny"
+        self.hass.services.async_call.side_effect = None
+        self.hass.services.async_call.return_value = {"weather.home": {"forecast": [{"temperature": 3}]}}
+        await self.refresh()
+        self.assertEqual(self.c.weather_rows, [{"temperature": 3}])
+
+    async def test_weather_waits_for_entity_then_fetches_without_half_hour_delay(self):
+        self.c.config["weather_entity"] = "weather.home"
+        self.hass.services.async_call.side_effect = None
+        self.hass.services.async_call.return_value = {"weather.home": {"forecast": [{"temperature": 2}]}}
+        for value in (None, "unknown", "unavailable"):
+            if value is not None:
+                self.states["weather.home"] = state(value)
+            await self.refresh()
+        self.hass.services.async_call.assert_not_awaited()
+        self.states["weather.home"] = state("sunny")
+        await self.refresh()
+        self.assertEqual(self.c.weather_rows, [{"temperature": 2}])
+        await self.refresh()
+        self.assertEqual(self.hass.services.async_call.await_count, 1)
+
+    async def test_weather_failure_retries_after_one_minute_then_uses_normal_interval(self):
+        self.c.config["weather_entity"] = "weather.home"
+        self.states["weather.home"] = state("sunny")
+        self.hass.services.async_call.side_effect = [FakeError("not loaded"),
+            {"weather.home": {"forecast": [{"temperature": 3}]}}]
+        for now, count in ((1000, 1), (1059, 1), (1060, 2), (1120, 2)):
+            with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=now):
+                await self.refresh()
+            self.assertEqual(self.hass.services.async_call.await_count, count)
+        self.assertEqual(self.c.weather_rows, [{"temperature": 3}])
+        self.assertIsNone(self.c.weather_error)
+
+    async def test_invalid_forecast_or_provider_timeout_keeps_local_control_running(self):
+        self.c.config.update(weather_entity="weather.home", control_enabled=True)
+        self.states["weather.home"] = state("sunny", temperature=3, humidity=70)
+        responses = iter(({"weather.home": {"forecast": None}}, TimeoutError("provider timeout")))
+
+        async def service(domain, action, data, **kwargs):
+            if domain == "weather":
+                response = next(responses)
+                if isinstance(response, TimeoutError):
+                    raise response
+                return response
+            await self.apply_service(domain, action, data, **kwargs)
+
+        self.hass.services.async_call.side_effect = service
+        for expected_issue in ("invalid hourly forecast", "provider timeout"):
+            self.c.weather_updated = None
+            await self.c.async_tick()
+            await self.c._weather_task
+            await self.c.async_tick()
+            self.assertTrue(self.c.weather_error)
+            self.assertIn(f"weather forecast: {expected_issue}", self.c.issues)
+            self.assertEqual(self.c.inputs.outdoor_temperature, 3)
+            self.assertTrue(self.c.decision.radiator)
+            self.assertEqual(self.states["climate.rad"].state, "heat")

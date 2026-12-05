@@ -99,7 +99,7 @@ class OptionsTests(unittest.TestCase):
             self.assertEqual(result["data"]["radiator_entity"], "climate.rad")
 
     async def test_export_uses_ha_timezone_and_does_not_save_or_reload_options(self):
-        self.flow.config_entry.runtime_data = SimpleNamespace(stopping=False)
+        self.flow.config_entry.runtime_data = SimpleNamespace(active=True)
         manager = SimpleNamespace(create_link=Mock(return_value="/api/export?authSig=test"))
         with patch.dict(sys.modules, {"custom_components.apartment_comfort.export":
                         fake_module("custom_components.apartment_comfort.export", setup_downloads=lambda hass: manager)}):
@@ -121,7 +121,7 @@ class OptionsTests(unittest.TestCase):
         self.assertEqual(result["errors"]["base"], "export_not_loaded")
 
     async def test_export_datetime_defaults_survive_frontend_time_edit(self):
-        self.flow.config_entry.runtime_data = SimpleNamespace(stopping=False)
+        self.flow.config_entry.runtime_data = SimpleNamespace(active=True)
         result = await self.flow.async_step_export()
         self.assertEqual(result["step_id"], "export")
         # ha-selector-datetime renders value.split(" ") then joins the date

@@ -95,7 +95,8 @@ class ThermalModel:
             exchange += config["window_exchange_per_hour"]
         ventilation = config["exhaust_exchange_per_hour"] * (data.kitchen_airflow or 0) / 100
         if data.shower_exhaust:
-            ventilation += config["shower_exchange_per_hour"]
+            fraction = data.shower_airflow / 100 if data.shower_airflow is not None else 1
+            ventilation += config["shower_exchange_per_hour"] * fraction
         exchange += ventilation * (1 if data.window is True else config["closed_window_exhaust_factor"])
         learned = self.forecast(temperature, outdoor, minutes) if config["learning_enabled"] else None
         if learned is not None:
@@ -127,12 +128,13 @@ class PID:
 
     def reset(self):
         self.integral = 0.0
+        self.integral_frozen = False
         self.previous = None
         self.derivative = 0.0
         self.context = None
         self.output = 0.0
 
-    def update(self, temperature, target, mode, now, config):
+    def update(self, temperature, target, mode, now, config, *, freeze_integral=False):
         context = (mode, target, config["controller"])
         if self.context != context:
             self.reset()
@@ -143,6 +145,7 @@ class PID:
         if self.previous is not None:
             dt = (now - self.previous[0]) / 60
             if dt <= 0:
+                self.integral_frozen |= freeze_integral
                 return self.output
             if dt > 5:
                 self.reset()
@@ -158,7 +161,9 @@ class PID:
         proposed = max(0.0, min(1.0, self.integral + config["pid_ki"] * error * dt))
         raw = p + proposed + d
         # Conditional integration: never accumulate into output saturation.
-        if 0 <= raw <= 1 or (raw > 1 and error < 0) or (raw < 0 and error > 0):
+        if (not freeze_integral and not self.integral_frozen and
+                (0 <= raw <= 1 or (raw > 1 and error < 0) or (raw < 0 and error > 0))):
             self.integral = proposed
+        self.integral_frozen = freeze_integral
         self.output = max(0.0, min(1.0, p + self.integral + d))
         return self.output

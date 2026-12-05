@@ -81,13 +81,12 @@ class ComfortNotifications:
                     if f"unavailable:{entity}" in result:
                         continue
                     state = c.hass.states.get(entity)
-                    matches = state is not None and state.state == "on" and entity in c.owned
-                    if matches and entity.startswith("fan."):
-                        actual = state.attributes.get("percentage")
-                        matches = isinstance(actual, (float, int)) and abs(actual - d.fan_percent) <= 1
-                    if not matches:
+                    target = d.fan_percent
+                    if state and entity.startswith("fan."):
+                        target = c._fan_target(entity, state, target)
+                    if not c._fan_at_target(entity, state, target):
                         result[f"fan:{entity}"] = (
-                            f"Запрошен обдув {d.fan_percent} %, но {entity} не подтвердил выполнение. "
+                            f"Запрошен обдув {target} %, но {entity} не подтвердил выполнение. "
                             "Проверьте контроллер вентилятора и внешнее управление.")
         # Stable keys keep changing exception text from restarting the delay.
         command_issues = [issue for issue in c.issues
@@ -125,7 +124,7 @@ class ComfortNotifications:
                     "message": message,
                     "data": {"tag": f"{c.entry.entry_id}:{key}"},
                 }, blocking=True)
-            except (HomeAssistantError, ValueError) as err:
+            except (HomeAssistantError, TimeoutError, ValueError) as err:
                 c.issues.append(f"notifications: delivery failed ({type(err).__name__})")
             else:
                 self.sent[key] = wall

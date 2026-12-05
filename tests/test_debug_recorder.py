@@ -85,7 +85,8 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorder.dropped, 1)
 
     def test_state_attributes_exclude_arbitrary_metadata(self):
-        state = SimpleNamespace(state="heat", last_updated="now", attributes={
+        state = SimpleNamespace(state="heat", last_updated="then", last_reported="now", attributes={
             "temperature": 22, "access_token": "secret", "friendly_name": "Bedroom"})
         self.assertEqual(state_snapshot(state)["attributes"], {"temperature": 22})
+        self.assertEqual(state_snapshot(state)["last_reported"], "now")
 

@@ -72,6 +72,10 @@ LABELS = {
     "shower_clear": ("Shower humidity clear (%)", "Нормализация влажности душа (%)"),
     "cooling_margin": ("Outdoor cooling recommendation margin (°C)", "Разница для рекомендации охлаждения улицей (°C)"),
     "window_min_temperature": ("Minimum room temperature while airing (°C)", "Минимальная температура квартиры при проветривании (°C)"),
+    "airing_max_drop": ("Pause exhaust this far below room target (°C)", "Пауза вытяжек при отклонении ниже цели (°C)"),
+    "airing_airflow_limit": ("Exhaust limit near room target while airing (%)", "Предел вытяжек вблизи цели при проветривании (%)"),
+    "airing_radiator_boost": ("Extra radiator setpoint while airing (°C)", "Добавка к уставке радиатора при проветривании (°C)"),
+    "airing_fan_boost": ("Extra radiator fan speed while airing (percentage points)", "Добавка к обдуву при проветривании (процентные пункты)"),
 }
 LABELS.update({
     "background_exchange_per_hour": ("Background thermal exchange (1/h)", "Фоновый теплообмен (1/ч)"),
@@ -118,6 +122,8 @@ ERRORS = {
 RECOMMENDATIONS = {
     "none": ("No recommendation", "Нет рекомендаций"),
     "check_window_sensor": ("Check window sensor", "Проверьте датчик окна"),
+    "check_room_temperature": ("Check the room temperature sensor", "Проверьте датчик температуры комнаты"),
+    "close_window_cold": ("Close the window to retain heat", "Закройте окно, чтобы сохранить тепло"),
     "close_window": ("Window may be closed", "Окно можно закрыть"),
     "close_window_cold_air_quality_unresolved": ("Close window: room is cold; air quality still needs attention", "Закройте окно: прохладно; качество воздуха ещё требует внимания"),
     "keep_window_open": ("Continue airing", "Продолжайте проветривание"),

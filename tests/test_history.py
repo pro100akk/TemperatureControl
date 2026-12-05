@@ -24,6 +24,22 @@ def recorded_cycle(engine, data, now, mode="heat"):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_checkpoint_retains_airing_pause_and_integral_at_window_closure(self):
+        engine = Engine({"controller": "pi", "heat_with_window_open": True, "kitchen_control_enabled": True})
+        data = Inputs(temperature=21.5, period="day", outdoor_temperature=-2, co2=1500)
+        recorded_cycle(engine, data, 0)
+        recorded_cycle(engine, data, 60)
+        data.window, data.temperature = True, 21
+        recorded_cycle(engine, data, 120)
+        data.temperature = 21.2
+        paused = recorded_cycle(engine, data, 180)["data"]
+        self.assertEqual(paused["decision"]["airing_stage"], "paused")
+        self.assertEqual(replay_cycle(paused)["differences"], {})
+        data.window = False
+        closed = recorded_cycle(engine, data, 240)["data"]
+        self.assertTrue(closed["replay"]["pid"]["integral_frozen"])
+        self.assertEqual(replay_cycle(closed)["differences"], {})
+
     def test_anonymization_preserves_keyword_schema_fields(self):
         record = {"event": "command_result", "data": {
             "success": False, "error_type": "HomeAssistantError", "duration_ms": 14650,

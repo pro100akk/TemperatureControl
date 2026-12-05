@@ -13,8 +13,8 @@ def checkpoint(engine, now, predicted):
         "version": 1, "now": now, "predicted": predicted,
         "config": {k: v for k, v in engine.config.items() if k not in ("name", "notification_service")},
         "engine": {k: dict(v) if isinstance(v, dict) else v
-                   for k in (*ENGINE_FIELDS, "fan_ramp") for v in (getattr(engine, k),)},
-        "pid": {k: getattr(engine.pid, k) for k in PID_FIELDS},
+                   for k in (*ENGINE_FIELDS, "fan_ramp", "airing_stage") for v in (getattr(engine, k),)},
+        "pid": {k: getattr(engine.pid, k) for k in (*PID_FIELDS, "integral_frozen")},
     }
 
 
@@ -24,6 +24,8 @@ def replay_cycle(data, config_overrides=None):
     if saved["version"] != 1:
         raise ValueError("Unsupported replay checkpoint version")
     engine = Engine(saved["config"] | (config_overrides or {}))
+    engine.airing_stage = saved["engine"].get("airing_stage", "normal")
+    engine.pid.integral_frozen = saved["pid"].get("integral_frozen", False)
     if saved["engine"].get("fan_ramp") is not None:
         engine.fan_ramp = dict(saved["engine"]["fan_ramp"])
     for key in ENGINE_FIELDS:
@@ -37,5 +39,7 @@ def replay_cycle(data, config_overrides=None):
     result = asdict(engine.evaluate(Inputs(**data["inputs"]), saved["now"], data["mode"],
                                    data.get("override"), predicted_temperature=saved["predicted"]))
     differences = {key: {"recorded": data["decision"].get(key), "replayed": value}
-                   for key, value in result.items() if data["decision"].get(key) != value}
+                   for key, value in result.items()
+                   if (key in data["decision"] or key not in ("airing_stage", "shower_airflow_percent"))
+                   and data["decision"].get(key) != value}
     return {"decision": result, "differences": differences}

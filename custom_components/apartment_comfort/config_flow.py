@@ -4,10 +4,7 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from zoneinfo import ZoneInfo
 
-try:  # HA renamed its validation dependency; support both generations.
-    import probatio as vol
-except ImportError:
-    import voluptuous as vol
+import probatio
 
 from homeassistant import config_entries
 from homeassistant.core import callback
@@ -44,6 +41,8 @@ POLICY_RANGES = {
     "humidity_high": (40, 90, 1), "humidity_clear": (30, 85, 1),
     "shower_high": (45, 95, 1), "shower_clear": (35, 90, 1),
     "cooling_margin": (0.5, 5, 0.1), "window_min_temperature": (12, 24, 0.5),
+    "airing_max_drop": (0.3, 3, 0.1), "airing_airflow_limit": (10, 100, 5),
+    "airing_radiator_boost": (0, 3, 0.1), "airing_fan_boost": (0, 40, 1),
 }
 
 NOTIFICATION_RANGES = {
@@ -57,19 +56,19 @@ NOTIFICATION_RANGES = {
 def schema_for(step, values):
     fields = {}
     if step == "debug":
-        fields[vol.Required("debug_enabled", default=values["debug_enabled"])] = selector.BooleanSelector()
+        fields[probatio.Required("debug_enabled", default=values["debug_enabled"])] = selector.BooleanSelector()
         for key, low, high in (("debug_max_file_mb", 1, 50), ("debug_backup_count", 1, 10)):
-            fields[vol.Required(key, default=values[key])] = selector.NumberSelector(
+            fields[probatio.Required(key, default=values[key])] = selector.NumberSelector(
                 {"min": low, "max": high, "step": 1, "mode": "box"})
     if step == "notifications":
         for key in ("notifications_enabled", "notify_errors", "notify_heating_outage"):
-            fields[vol.Required(key, default=values[key])] = selector.BooleanSelector()
-        fields[vol.Required("notification_service", default=values["notification_service"])] = selector.TextSelector()
+            fields[probatio.Required(key, default=values[key])] = selector.BooleanSelector()
+        fields[probatio.Required("notification_service", default=values["notification_service"])] = selector.TextSelector()
         for key, (low, high, increment) in NOTIFICATION_RANGES.items():
-            fields[vol.Required(key, default=values[key])] = selector.NumberSelector(
+            fields[probatio.Required(key, default=values[key])] = selector.NumberSelector(
                 {"min": low, "max": high, "step": increment, "mode": "box"})
     if step == "user":
-        fields[vol.Required("name", default=values["name"])] = selector.TextSelector()
+        fields[probatio.Required("name", default=values["name"])] = selector.TextSelector()
         entities = SENSOR_FIELDS
     elif step == "devices":
         entities = ACTUATOR_FIELDS
@@ -77,35 +76,35 @@ def schema_for(step, values):
         entities = {}
     for key, domains in entities.items():
         if key in ("temperature_entity", "period_entity"):
-            marker = vol.Required(key, description={"suggested_value": values.get(key)})
+            marker = probatio.Required(key, description={"suggested_value": values.get(key)})
         else:
-            marker = vol.Optional(key, description={"suggested_value": values.get(key)})
+            marker = probatio.Optional(key, description={"suggested_value": values.get(key)})
         if key == "radiator_fan_entity":
-            marker = vol.Optional(key, description={"suggested_value": entity_ids(values, (key,))})
+            marker = probatio.Optional(key, description={"suggested_value": entity_ids(values, (key,))})
         fields[marker] = selector.EntitySelector({"domain": domains, **({"multiple": True} if key == "radiator_fan_entity" else {})})
     if step == "periods":
         for period in PERIODS:
             for suffix in ("state", "temperature"):
                 key = f"{period}_{suffix}"
-                fields[vol.Required(key, default=values[key])] = (
+                fields[probatio.Required(key, default=values[key])] = (
                     selector.TextSelector() if suffix == "state" else
                     selector.NumberSelector({"min": 16, "max": 28, "step": 0.1, "mode": "box", "unit_of_measurement": "°C"})
                 )
     if step == "policy":
-        fields[vol.Required("kitchen_speed_curve", default=values["kitchen_speed_curve"])] = selector.TextSelector()
-        fields[vol.Required("fan_temperature_source", default=values["fan_temperature_source"])] = selector.SelectSelector(
+        fields[probatio.Required("kitchen_speed_curve", default=values["kitchen_speed_curve"])] = selector.TextSelector()
+        fields[probatio.Required("fan_temperature_source", default=values["fan_temperature_source"])] = selector.SelectSelector(
             {"options": ["surface", "pipe"], "mode": "dropdown", "translation_key": "fan_temperature_source"})
-        fields[vol.Required("controller", default=values["controller"])] = selector.SelectSelector(
+        fields[probatio.Required("controller", default=values["controller"])] = selector.SelectSelector(
             {"options": ["hysteresis", "pi", "pid"], "mode": "dropdown"})
         for key in ("control_enabled", "floor_enabled", "learning_enabled",
                     "heat_with_window_open", "radiator_compensation",
                     "kitchen_control_enabled", "shower_control_enabled", "kitchen_night_allowed"):
-            fields[vol.Required(key, default=values[key])] = selector.BooleanSelector()
+            fields[probatio.Required(key, default=values[key])] = selector.BooleanSelector()
         for key, (low, high, increment) in POLICY_RANGES.items():
-            fields[vol.Required(key, default=values[key])] = selector.NumberSelector(
+            fields[probatio.Required(key, default=values[key])] = selector.NumberSelector(
                 {"min": low, "max": high, "step": increment, "mode": "box"}
             )
-    return vol.Schema(fields)
+    return probatio.Schema(fields)
 
 
 class FlowMixin:
@@ -230,7 +229,7 @@ class ComfortOptionsFlow(FlowMixin, config_entries.OptionsFlow):
                 errors["base"] = "invalid_export_range"
             if not errors:
                 coordinator = getattr(self.config_entry, "runtime_data", None)
-                if coordinator is None or coordinator.stopping:
+                if coordinator is None or not coordinator.active:
                     errors["base"] = "export_not_loaded"
                 else:
                     from .export import setup_downloads
@@ -240,16 +239,16 @@ class ComfortOptionsFlow(FlowMixin, config_entries.OptionsFlow):
                     return await self.async_step_export_ready()
         return self.async_show_form(
             step_id="export", errors=errors, description_placeholders={"timezone": str(zone)},
-            data_schema=vol.Schema({
-                vol.Required("start", default=values["start"]): selector.DateTimeSelector(),
-                vol.Required("end", default=values["end"]): selector.DateTimeSelector(),
-                vol.Required("anonymize", default=values["anonymize"]): selector.BooleanSelector(),
+            data_schema=probatio.Schema({
+                probatio.Required("start", default=values["start"]): selector.DateTimeSelector(),
+                probatio.Required("end", default=values["end"]): selector.DateTimeSelector(),
+                probatio.Required("anonymize", default=values["anonymize"]): selector.BooleanSelector(),
             }))
 
     async def async_step_export_ready(self, user_input=None):
         if user_input is not None:
             return self.async_abort(reason="export_closed")
-        return self.async_show_form(step_id="export_ready", data_schema=vol.Schema({}),
+        return self.async_show_form(step_id="export_ready", data_schema=probatio.Schema({}),
                                     description_placeholders={
                                         # ICU parses translation templates before substituting
                                         # values. Keep HTML attributes out of the template.

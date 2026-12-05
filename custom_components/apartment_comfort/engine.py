@@ -38,6 +38,7 @@ class Inputs:
     kitchen_airflow: float | None = None
     weather_condition: str | None = None
     weather_temperature_delta: float = 0.0
+    shower_airflow: float | None = None
 
 
 @dataclass
@@ -58,6 +59,8 @@ class Decision:
     exhaust_recommendations: list[str] = field(default_factory=list)
     kitchen_airflow_percent: float = 0
     shower_requested: bool = False
+    airing_stage: str = "normal"
+    shower_airflow_percent: float = 0
 
 
 class Engine:
@@ -71,6 +74,7 @@ class Engine:
         self.floor_since: float | None = None
         self.floor_locked = False
         self.fan_ramp = None
+        self.airing_stage = "normal"
         self.air_flags = {"co2": False, "humidity": False, "shower": False}
 
     def _ramp_fan(self, base, maximum, target, now):
@@ -91,7 +95,25 @@ class Engine:
                 return float(self.config[f"{key}_temperature"])
         return None
 
-    def _air(self, data: Inputs, decision: Decision) -> None:
+    def _airing_stage(self, data, target):
+        temperature = data.temperature
+        if temperature is None or not isfinite(temperature):
+            return "paused"
+        minimum = self.config["window_min_temperature"]
+        # A missing outdoor reading must not disable protection against cold air.
+        outside = data.outdoor_temperature
+        cooling_air = outside is None or not isfinite(outside) or outside < temperature
+        if cooling_air and target is not None:
+            minimum = max(minimum, target - self.config["airing_max_drop"])
+        if temperature <= minimum or (self.airing_stage == "paused" and temperature < minimum + 0.3):
+            return "paused"
+        if cooling_air and target is not None:
+            # Resume the normal exhaust rate only after the room warms a little.
+            if temperature <= target + (0.7 if self.airing_stage == "limited" else 0.5):
+                return "limited"
+        return "normal"
+
+    def _air(self, data: Inputs, decision: Decision, cold_room: bool) -> None:
         c = self.config
         for key, value, high, clear in (
             ("co2", data.co2, c["co2_high"], c["co2_clear"]),
@@ -131,9 +153,7 @@ class Engine:
         if data.window is None:
             decision.recommendation = "check_window_sensor"
         elif data.window:
-            if data.temperature is not None and data.temperature <= c["window_min_temperature"]:
-                decision.recommendation = "close_window_cold_air_quality_unresolved" if reasons else "close_window"
-            elif reasons:
+            if reasons:
                 decision.recommendation = "keep_window_open"
             elif (any(value is None for value in (data.co2, data.cooking))
                   or "humidity_check_outdoor_air" in decision.exhaust_recommendations
@@ -143,9 +163,7 @@ class Engine:
             else:
                 decision.recommendation = "close_window"
         elif reasons:
-            decision.recommendation = "open_window_briefly" if (
-                data.temperature is not None and data.temperature <= c["window_min_temperature"]
-            ) else "open_window"
+            decision.recommendation = "open_window_briefly" if cold_room else "open_window"
         elif decision.exhaust_recommendations:
             decision.recommendation = "check_ventilation"
 
@@ -155,7 +173,9 @@ class Engine:
         c = self.config
         target = self.target(data.period, override)
         d = Decision(target, "idle", "within_band", predicted_temperature=predicted_temperature)
-        self._air(data, d)
+        stage = self._airing_stage(data, target)
+        self._air(data, d, cold_room=stage == "paused" and data.temperature is not None)
+        self.airing_stage = d.airing_stage = stage if data.window is True else "normal"
         night = data.period in (c["night_state"], c["pre_sleep_state"], c["pre_wake_state"])
         # Gentle cooling begins at the upper comfort edge; escalation has no timer.
         cold_air = (data.temperature is not None and isfinite(data.temperature)
@@ -188,6 +208,20 @@ class Engine:
                         ("cooking", data.cooking is True), ("free_cooling", True)))):
                 d.kitchen_airflow_percent = min(c["kitchen_airflow_percent"],
                     c["kitchen_night_airflow_percent"] if night else 100)
+        if d.airing_stage == "limited":
+            d.kitchen_airflow_percent = min(d.kitchen_airflow_percent, c["airing_airflow_limit"])
+        elif d.airing_stage == "paused":
+            d.kitchen_airflow_percent = 0
+            d.shower_requested = False
+            if data.temperature is None or not isfinite(data.temperature):
+                d.recommendation = "check_room_temperature"
+            elif (d.ventilation_reasons or self.air_flags["shower"]
+                  or d.recommendation == "check_air_quality_before_closing"):
+                d.recommendation = "close_window_cold_air_quality_unresolved"
+            else:
+                d.recommendation = "close_window_cold"
+        if d.shower_requested:
+            d.shower_airflow_percent = c["airing_airflow_limit"] if d.airing_stage == "limited" else 100
         if mode == "off":
             d.status, d.reason = "off", "disabled_by_user"
         elif data.temperature is None or not isfinite(data.temperature):
@@ -210,7 +244,8 @@ class Engine:
             elif error >= 0:
                 self.cooling = False
             if c["controller"] in ("pi", "pid"):
-                demand = self.pid.update(data.temperature, target, mode, now, c)
+                demand = self.pid.update(data.temperature, target, mode, now, c,
+                                         freeze_integral=data.window is True)
                 self.heating = mode == "heat" and demand > 0 and error > -band
                 self.cooling = mode == "cool" and demand > 0 and error < band
                 d.demand_percent = round(demand * 100, 1)
@@ -226,6 +261,10 @@ class Engine:
                 d.radiator = bool(c.get("radiator_entity")) and data.heating_available is not False
                 if d.radiator:
                     d.status, d.reason = "heating", "radiator_priority"
+                    compensate = data.window is True and cold_air and error > 0
+                    if compensate and c["airing_radiator_boost"]:
+                        d.actuator_target = min(target + c["pid_max_offset"],
+                                                d.actuator_target + c["airing_radiator_boost"])
                     pipe_mode = c["fan_temperature_source"] == "pipe"
                     needs_heat_confirmation = pipe_mode or bool(c.get("radiator_temperature_entity"))
                     fan_temperature = data.pipe_temperature if pipe_mode else data.radiator_temperature
@@ -250,6 +289,8 @@ class Engine:
                             d.fan_percent = self._ramp_fan(d.fan_percent, maximum, target, now)
                         else:
                             self.fan_ramp = None
+                        if compensate:
+                            d.fan_percent = int(min(maximum, d.fan_percent + c["airing_fan_boost"]))
                         d.fan_reason = "requested" if d.fan_percent else "speed_limit_zero"
                 if error >= c["floor_deficit"] or (self.floor_since is not None and error > 0):
                     if self.deficit_since is None:

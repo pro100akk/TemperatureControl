@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Check repository metadata
         run: python tools/configure_repository.py --check --repository "$GITHUB_REPOSITORY"
       - name: Unit tests
@@ -53,3 +53,14 @@ jobs:
           category: integration
           ignore: brands
           comment: "false"
+
+  core-lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify setup failure, retry and shutdown on Core 2026.12.0
+        run: >-
+          docker run --rm --network none --entrypoint python
+          -v "$GITHUB_WORKSPACE:/source:ro"
+          ghcr.io/home-assistant/home-assistant:2026.12.0 /source/tests/core_lifecycle.py

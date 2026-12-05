@@ -10,12 +10,12 @@ from .entity import ComfortEntity
 
 async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities([ComfortClimate(entry.runtime_data)])
+    entry.runtime_data.prepared_platforms.add("climate")
 
 
 class ComfortClimate(ComfortEntity, ClimateEntity):
-    _enable_turn_on_off_backwards_compatibility = False
     _attr_translation_key = "thermostat"
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 0.1
     _attr_min_temp = 16
     _attr_max_temp = 28
@@ -27,7 +27,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         self._attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL]
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         return self.coordinator.inputs.temperature
 
     @property
@@ -35,7 +35,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         return self.coordinator.inputs.room_humidity
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         return self.coordinator.decision.target if self.coordinator.decision else None
 
     @property
@@ -91,7 +91,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
     async def async_set_preset_mode(self, preset_mode):
         if preset_mode == "schedule":
             await self.coordinator.async_resume_schedule()
-        elif preset_mode == "temporary" and self.target_temperature is not None:
-            await self.coordinator.async_set_target(self.target_temperature)
+        elif preset_mode == "temporary" and self.native_target_temperature is not None:
+            await self.coordinator.async_set_target(self.native_target_temperature)
         else:
             raise ServiceValidationError("Choose schedule or set a temporary temperature")

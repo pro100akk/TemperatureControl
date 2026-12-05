@@ -165,8 +165,12 @@ class HeatNotificationTests(unittest.TestCase):
         self.c.issues.clear()
         await alerts.async_update(162)
         self.assertEqual(self.hass.services.async_call.await_count, 1)
-        self.hass.services.async_call.side_effect = None
+        self.hass.services.async_call.side_effect = TimeoutError()
         await alerts.async_update(221)
+        self.assertFalse(alerts.sent)
+        self.assertIn("notifications: delivery failed (TimeoutError)", self.c.issues)
+        self.hass.services.async_call.side_effect = None
+        await alerts.async_update(281)
         self.assertIn("response:radiator_entity", alerts.sent)
 
     def test_fan_response_and_sensor_fault_conditions(self):

@@ -146,7 +146,7 @@ class BundleTests(unittest.TestCase):
 class DownloadTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.entry = SimpleNamespace(entry_id="zone", domain="apartment_comfort", runtime_data=SimpleNamespace(
-            stopping=False, debug=SimpleNamespace(task=None, io_lock=Lock())))
+            active=True, debug=SimpleNamespace(task=None, io_lock=Lock())))
         self.hass = SimpleNamespace(data={}, config=SimpleNamespace(path=lambda folder: folder),
             async_create_task=asyncio.create_task,
             config_entries=SimpleNamespace(async_get_entry=lambda entry_id: self.entry),
@@ -179,10 +179,10 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(web.HTTPGone):
             await self.downloads.get(None, ticket)
         ticket = self.ticket()
-        self.entry.runtime_data.stopping = True
+        self.entry.runtime_data.active = False
         with self.assertRaises(web.HTTPNotFound):
             await self.downloads.get(None, ticket)
-        self.entry.runtime_data.stopping = False
+        self.entry.runtime_data.active = True
         async with self.downloads.busy:
             with self.assertRaises(web.HTTPConflict):
                 await self.downloads.get(None, ticket)

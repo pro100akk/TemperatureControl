@@ -23,7 +23,7 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual(d.kitchen_airflow_percent, 0)
         d = engine.evaluate(data, 0, predicted_temperature=22.4)
         self.assertTrue(d.shower_requested)
-        self.assertEqual(d.kitchen_airflow_percent, 50)
+        self.assertEqual(d.kitchen_airflow_percent, 20)
         self.assertIn("free_cooling", d.ventilation_reasons)
         data.temperature = 23.1
         self.assertEqual(engine.evaluate(data, 0, predicted_temperature=22).kitchen_airflow_percent, 50)
@@ -37,7 +37,7 @@ class ForecastTests(unittest.TestCase):
             self.assertFalse(d.shower_requested)
             self.assertEqual(d.kitchen_airflow_percent, 0)
         data = Inputs(temperature=22.3, period="day", window=True, outdoor_temperature=5, co2=1400)
-        self.assertEqual(engine.evaluate(data, 0).kitchen_airflow_percent, 50)
+        self.assertEqual(engine.evaluate(data, 0).kitchen_airflow_percent, 20)
         self.assertFalse(engine.evaluate(data, 0, "off").shower_requested)
         data.period, data.co2 = "night", 500
         self.assertEqual(engine.evaluate(data, 0, predicted_temperature=24).kitchen_airflow_percent, 0)
@@ -50,6 +50,72 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual(status, "estimated")
         data.kitchen_airflow = 0
         self.assertGreater(model.estimate(data, 30, DEFAULTS)[0], value)
+
+    def test_exhaust_stages_follow_room_target_and_recover_with_hysteresis(self):
+        engine = Engine({"shower_control_enabled": True, "kitchen_control_enabled": True,
+                         "kitchen_airflow_percent": 60, "day_temperature": 26})
+        data = Inputs(period="day", window=True, outdoor_temperature=-2, co2=1900, shower_humidity=80)
+        for temp, stage, kitchen, shower in ((27, "normal", 60, 100), (25.3, "limited", 20, 20),
+                                             (25, "paused", 0, 0), (25.2, "paused", 0, 0),
+                                             (25.3, "limited", 20, 20), (26.6, "limited", 20, 20),
+                                             (26.8, "normal", 60, 100)):
+            data.temperature = temp
+            d = engine.evaluate(data, 0)
+            self.assertEqual((d.airing_stage, d.kitchen_airflow_percent, d.shower_airflow_percent),
+                             (stage, kitchen, shower))
+            if stage == "paused":
+                self.assertIn("co2", d.ventilation_reasons)
+                self.assertEqual(d.recommendation, "close_window_cold_air_quality_unresolved")
+        data.temperature, data.outdoor_temperature = 24, 28
+        self.assertEqual(engine.evaluate(data, 0).airing_stage, "normal")
+        data.temperature = 18
+        self.assertEqual(engine.evaluate(data, 0).airing_stage, "paused")
+        data.temperature = None
+        self.assertEqual(engine.evaluate(data, 0).recommendation, "check_room_temperature")
+        data.window = False
+        d = engine.evaluate(data, 0)
+        self.assertEqual((d.airing_stage, d.kitchen_airflow_percent, d.shower_airflow_percent), ("normal", 0, 100))
+
+    def test_airing_boost_uses_available_radiator_and_hot_fan_with_period_cap(self):
+        engine = Engine({"radiator_entity": "climate.rad", "radiator_fan_entity": "fan.rad",
+                         "heat_with_window_open": True, "controller": "hysteresis",
+                         "night_temperature": 22, "night_fan_percent": 37})
+        data = Inputs(period="day", temperature=21.5, radiator_temperature=40, outdoor_temperature=-2)
+        normal = engine.evaluate(data, 0)
+        data.window = True
+        boosted = engine.evaluate(data, 30)
+        self.assertEqual(boosted.actuator_target, normal.actuator_target + 1)
+        self.assertEqual(boosted.fan_percent, normal.fan_percent + 15)
+        data.window = False
+        self.assertEqual(engine.evaluate(data, 60).fan_percent, normal.fan_percent)
+        data.window, data.period = True, "night"
+        self.assertEqual(engine.evaluate(data, 90).fan_percent, 37)
+        engine.config["pid_max_offset"] = 0.5
+        data.radiator_temperature = 22
+        d = engine.evaluate(data, 120)
+        self.assertEqual((d.actuator_target, d.fan_percent), (22.5, 0))
+        data.heating_available = False
+        self.assertFalse(engine.evaluate(data, 150).radiator)
+        data.heating_available = True
+        engine.config["heat_with_window_open"] = False
+        self.assertFalse(engine.evaluate(data, 180).radiator)
+
+    def test_pi_integral_is_held_until_first_fully_closed_interval(self):
+        engine = Engine({"controller": "pi", "pid_kp": 0.1, "pid_ki": 0.05, "heat_with_window_open": True})
+        data = Inputs(period="day", temperature=21.5)
+        engine.evaluate(data, 0)
+        engine.evaluate(data, 60)
+        integral = engine.pid.integral
+        self.assertGreater(integral, 0)
+        data.window = True
+        for now in range(120, 721, 60):
+            engine.evaluate(data, now)
+            self.assertEqual(engine.pid.integral, integral)
+        data.window = False
+        engine.evaluate(data, 780)
+        self.assertEqual(engine.pid.integral, integral)
+        engine.evaluate(data, 840)
+        self.assertGreater(engine.pid.integral, integral)
 
     def test_shower_has_no_outdoor_effect_when_closed(self):
         model = ThermalModel()
@@ -111,6 +177,8 @@ class ForecastTests(unittest.TestCase):
         data.window = True
         config["window_exchange_per_hour"] = 0
         self.assertEqual(model.estimate(data, 60, config)[0], 18)
+        data.shower_airflow = 20
+        self.assertEqual(model.estimate(data, 60, config)[0], 21.2)
 
     def test_configurable_heat_sources_and_fan_requires_heat(self):
         model = ThermalModel()
@@ -201,6 +269,52 @@ class VentilationAdapterTests(unittest.TestCase):
         await self.c._exhaust("kitchen_exhaust_entity", 0)
         self.hass.services.async_call.assert_not_awaited()
 
+    async def test_pulsed_shower_stops_on_cold_cutoff_and_during_manual_pause(self):
+        self.c.config.update(control_enabled=True, shower_control_enabled=True, shower_exhaust_entity="switch.shower",
+                             shower_humidity_entity="sensor.humidity", window_entity="binary_sensor.window")
+        self.c.engine.config.update(self.c.config)
+        self.states.update({"switch.shower": state("off"), "sensor.humidity": state("85", unit_of_measurement="%"),
+                            "binary_sensor.window": state("on")})
+        self.states["sensor.room"].state = "22"
+        with patch("custom_components.apartment_comfort.coordinator.monotonic") as clock:
+            for now, expected in ((0, "on"), (59, "on"), (60, "off"), (299, "off"), (300, "on")):
+                clock.return_value = now
+                await self.c.async_tick()
+                self.assertEqual(self.states["switch.shower"].state, expected)
+            self.states["sensor.room"].state = "21"
+            clock.return_value = 301
+            await self.c.async_tick()
+            self.assertEqual(self.states["switch.shower"].state, "off")
+            self.states["sensor.room"].state = "21.4"
+            clock.return_value = 302
+            await self.c.async_tick()
+            self.assertEqual(self.states["switch.shower"].state, "on")
+            self.c.manual_hold = True
+            await self.c.async_tick()
+            self.assertEqual(self.states["switch.shower"].state, "off")
+            self.assertFalse(self.c.exhaust_duty_since)
+
+    async def test_limited_exhaust_honors_curve_device_steps_and_external_owner(self):
+        self.c.inputs = Inputs(period="day", window=True, temperature=22, outdoor_temperature=-2, co2=1900)
+        self.c.decision = self.c.engine.evaluate(self.c.inputs, 0)
+        self.c.config.update(kitchen_exhaust_entity="light.hood", shower_exhaust_entity="fan.shower",
+                             kitchen_speed_curve="0:0,35:1,50:55,75:90,100:100")
+        self.states["light.hood"] = state("off", supported_color_modes=["brightness"])
+        await self.c._exhaust("kitchen_exhaust_entity", 20)
+        self.assertEqual(self.hass.services.async_call.call_args.args[2]["brightness_pct"], 40)
+        self.states["fan.shower"] = state("off", supported_features=1, percentage_step=100/3)
+        with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=0):
+            await self.c._exhaust("shower_exhaust_entity", 20)
+        self.assertEqual(self.states["fan.shower"].attributes["percentage"], 33)
+        self.assertEqual(self.c._read().shower_airflow, 33)
+        with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=190):
+            await self.c._exhaust("shower_exhaust_entity", 20)
+        self.assertEqual(self.states["fan.shower"].state, "off")
+        self.states["fan.shower"].state = "on"
+        self.hass.services.async_call.reset_mock()
+        await self.c._exhaust("shower_exhaust_entity", 0)
+        self.hass.services.async_call.assert_not_awaited()
+
     async def test_external_running_device_is_not_seized(self):
         self.c.config["shower_exhaust_entity"] = "switch.shower"
         self.states["switch.shower"] = state("on")
@@ -242,7 +356,7 @@ class VentilationAdapterTests(unittest.TestCase):
         old, new = state("on"), state("off")
         old.context = SimpleNamespace(id="own", parent_id=None, user_id=None)
         new.context = SimpleNamespace(id="external", parent_id="other-automation", user_id=None)
-        self.hass.async_create_task = lambda coro: coro.close()
+        self.hass.async_create_task = lambda coro, **kw: coro.close()
         self.c._changed(SimpleNamespace(data={"entity_id": "switch.shower", "old_state": old, "new_state": new}))
         self.assertNotIn("switch.shower", self.c.exhaust_holds)
         self.assertFalse(self.c.manual_hold)
@@ -255,7 +369,7 @@ class VentilationAdapterTests(unittest.TestCase):
         old, new = state("off"), state("on")
         old.context = SimpleNamespace(id="before", parent_id=None, user_id=None)
         new.context = SimpleNamespace(id="own", parent_id=None, user_id=None)
-        self.hass.async_create_task = lambda coro: coro.close()
+        self.hass.async_create_task = lambda coro, **kw: coro.close()
         self.c._changed(SimpleNamespace(data={"entity_id": "switch.shower", "old_state": old, "new_state": new}))
         self.assertNotIn("switch.shower", self.c.exhaust_holds)
         self.assertEqual(self.c.exhaust_expected["switch.shower"], ("on", None, None))
@@ -266,7 +380,9 @@ class VentilationAdapterTests(unittest.TestCase):
         self.states["switch.shower"] = state("off")
         restored = ComfortCoordinator(self.hass, self.entry)
         restored.store.data = {"exhaust_holds": ["switch.shower"]}
-        await restored.async_initialize()
+        await restored.async_restore()
+        restored.active = True
+        await restored.async_tick()
         self.assertIn("switch.shower", restored.exhaust_holds)
         await restored.async_resume_schedule()
         self.assertFalse(restored.exhaust_holds)
@@ -294,7 +410,7 @@ class VentilationAdapterTests(unittest.TestCase):
         old.context = SimpleNamespace(id="own", parent_id=None, user_id=None)
         new.context = SimpleNamespace(id="external", parent_id=None, user_id=None)
         self.states[entity] = new
-        self.hass.async_create_task = lambda coro: coro.close()
+        self.hass.async_create_task = lambda coro, **kw: coro.close()
         self.c._changed(SimpleNamespace(data={"entity_id": entity, "old_state": old, "new_state": new}))
         await self.c._exhaust("shower_exhaust_entity", 0)
         await self.c.async_stop()
@@ -316,7 +432,9 @@ class VentilationAdapterTests(unittest.TestCase):
         restored = ComfortCoordinator(self.hass, self.entry)
         restored.store.data = {"owned": ["switch.shower"],
                                "exhaust_expected": {"switch.shower": ["on", None, None]}}
-        await restored.async_initialize()
+        await restored.async_restore()
+        restored.active = True
+        await restored.async_tick()
         await restored.async_stop()
         self.hass.services.async_call.assert_not_awaited()
         self.assertNotIn("switch.shower", restored.owned)

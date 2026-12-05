@@ -13,7 +13,7 @@ from .version import VERSION
 _LOGGER = logging.getLogger(__name__)
 ATTRIBUTES = (
     "unit_of_measurement", "temperature", "current_temperature", "hvac_action",
-    "hvac_modes", "min_temp", "max_temp", "target_temp_step", "percentage",
+    "hvac_modes", "min_temp", "max_temp", "target_temp_step", "percentage", "percentage_step",
     "brightness", "supported_features", "supported_color_modes", "humidity",
 )
 
@@ -26,7 +26,7 @@ def state_snapshot(state):
         "state": state.state,
         "attributes": {k: state.attributes[k] for k in ATTRIBUTES if k in state.attributes},
         "last_updated": str(state.last_updated),
-        "last_reported": str(getattr(state, "last_reported", state.last_updated)),
+        "last_reported": str(state.last_reported),
     }
 
 

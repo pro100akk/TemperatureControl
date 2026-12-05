@@ -20,9 +20,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities([ComfortSensor(entry.runtime_data, key)
                         for key in ("status", "recommendation", "target", "predicted_temperature",
                                     "demand_percent", "forecast_status", "fan_status")])
+    entry.runtime_data.prepared_platforms.add("sensor")
 
 
 class ComfortSensor(ComfortEntity, SensorEntity):
+    _unrecorded_attributes = frozenset({
+        "thermal_model", "coefficients", "quality", "command_confirmation",
+    })
+
     def __init__(self, coordinator, key):
         super().__init__(coordinator, key)
         self.key = key
@@ -40,7 +45,8 @@ class ComfortSensor(ComfortEntity, SensorEntity):
         elif key == "recommendation":
             self._attr_icon = "mdi:window-open-variant"
             self._attr_device_class = SensorDeviceClass.ENUM
-            self._attr_options = ["none", "check_window_sensor", "close_window",
+            self._attr_options = ["none", "check_window_sensor", "check_room_temperature",
+                                  "close_window", "close_window_cold",
                                   "close_window_cold_air_quality_unresolved", "keep_window_open",
                                   "check_air_quality_before_closing", "open_window_briefly",
                                   "open_window", "check_ventilation"]
@@ -82,6 +88,9 @@ class ComfortSensor(ComfortEntity, SensorEntity):
                                                    if c.inputs.temperature is not None else None)}
         if self.key == "recommendation":
             return {"reasons": c.decision.ventilation_reasons,
+                    "airing_stage": c.decision.airing_stage,
+                    "kitchen_airflow_percent": c.decision.kitchen_airflow_percent,
+                    "shower_airflow_percent": c.decision.shower_airflow_percent,
                     "exhaust_recommendations": c.decision.exhaust_recommendations}
         if self.key == "status":
             return {"decision": asdict(c.decision), "inputs": asdict(c.inputs),

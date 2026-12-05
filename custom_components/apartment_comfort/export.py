@@ -108,7 +108,7 @@ class HistoryDownloads(HomeAssistantView):
             raise web.HTTPGone(text="Export link expired. Create a new export in integration settings.")
         entry = self.hass.config_entries.async_get_entry(spec["entry_id"])
         coordinator = getattr(entry, "runtime_data", None) if entry else None
-        if entry is None or entry.domain != DOMAIN or coordinator is None or coordinator.stopping:
+        if entry is None or entry.domain != DOMAIN or coordinator is None or not coordinator.active:
             raise web.HTTPNotFound(text="Integration is not loaded.")
         # Keep the single-export guard until executor work ends, even if the
         # browser disconnects and aiohttp cancels the request coroutine.

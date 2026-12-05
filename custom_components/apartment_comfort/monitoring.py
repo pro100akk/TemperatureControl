@@ -117,6 +117,9 @@ class QualityMetrics:
         self.started = None
         self.latest = None
         self.previous = None
+        self.previous_window = None
+        self.window_seconds = {"open": 0.0, "closed": 0.0}
+        self.in_band_seconds = dict.fromkeys(self.window_seconds, 0.0)
         self.seconds = self.absolute_error = self.squared_error = self.overheat_seconds = 0.0
         self.max_overshoot = 0.0
         self.switches = {}
@@ -136,10 +139,23 @@ class QualityMetrics:
             self.switches[entity] = self.switches.get(entity, 0) + 1
         self.device_states[entity] = value
 
-    def observe(self, now, temperature, target, deadband, active, predicted, horizon, context):
+    def observe(self, now, temperature, target, deadband, active, predicted, horizon, context,
+                *, window=None, ventilating=False):
         if self.started is None:
             self.started = now
         self.latest = now
+        if (active or ventilating) and window is not None and number(temperature) and number(target):
+            group = "open" if window else "closed"
+            if self.previous_window is not None:
+                then, previous_group, previous_target, in_band = self.previous_window
+                elapsed = now - then
+                if 0 < elapsed <= 120 and previous_group == group and previous_target == target:
+                    self.window_seconds[group] += elapsed
+                    if in_band:
+                        self.in_band_seconds[group] += elapsed
+            self.previous_window = (now, group, target, abs(temperature - target) <= deadband + 1e-9)
+        else:
+            self.previous_window = None
         valid = active and number(temperature) and number(target)
         if valid:
             error = temperature - target
@@ -175,6 +191,11 @@ class QualityMetrics:
         hours = (self.latest - self.started) / 3600 if self.started is not None else 0
         return {
             "scope": "since_reload", "observed_minutes": round(self.seconds / 60, 2),
+            "by_window": {group: {"observed_minutes": round(seconds / 60, 2),
+                                  "in_band_minutes": round(self.in_band_seconds[group] / 60, 2),
+                                  "in_band_percent": round(100 * self.in_band_seconds[group] / seconds, 1)
+                                                     if seconds else None}
+                          for group, seconds in self.window_seconds.items()},
             "mae_c": round(self.absolute_error / self.seconds, 3) if self.seconds else None,
             "rmse_c": round((self.squared_error / self.seconds) ** 0.5, 3) if self.seconds else None,
             "overheat_minutes": round(self.overheat_seconds / 60, 2),

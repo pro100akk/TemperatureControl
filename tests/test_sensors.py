@@ -50,6 +50,21 @@ class SensorTests(unittest.TestCase):
         self.assertEqual(fan.native_value, "surface_temperature_unavailable")
         self.assertEqual(fan.extra_state_attributes["required_temperature_above"], 22)
 
+    @adapter_tools.immediate_coroutine_test
+    async def test_recorder_excludes_large_model_but_keeps_sensor_history(self):
+        await self.c.async_tick()
+        self.c.engine.model.rates.update({
+            f"regime_{i}": dict(rate=1, count=12, mae=0.1, outdoor=-5)
+            for i in range(400)
+        })
+        for key in ("status", "predicted_temperature", "forecast_status"):
+            sensor = self.module.ComfortSensor(self.c, key)
+            attrs = sensor.extra_state_attributes
+            self.assertGreater(len(json.dumps(attrs).encode()), 16384)
+            recorded = {k: v for k, v in attrs.items() if k not in sensor._unrecorded_attributes}
+            self.assertLess(len(json.dumps(recorded).encode()), 16384)
+            self.assertIn("forecast_status" if key == "status" else "status", recorded)
+
     def test_diagnostic_states_have_bilingual_translations(self):
         root = Path(__file__).resolve().parents[1] / "custom_components/apartment_comfort/translations"
         for language in ("en", "ru"):
