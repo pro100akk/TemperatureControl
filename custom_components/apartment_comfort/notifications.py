@@ -1,5 +1,6 @@
 """Delayed, rate-limited mobile notifications, independent of control decisions."""
 
+import asyncio
 import re
 from math import isfinite
 from time import time
@@ -19,6 +20,10 @@ class ComfortNotifications:
         self.pending = {}
         self.sent = {}
         self.attempted = {}
+        self.queue = {}
+        self.task = None
+        self.sending = None
+        self.delivery_error = None
 
     def restore(self, saved):
         if isinstance(saved, dict):
@@ -71,7 +76,7 @@ class ComfortNotifications:
                 mismatch = False
                 if command and entity in c.owned and state is not None:
                     mismatch = (state.state != command[0]
-                                or (len(command) == 2 and state.attributes.get("temperature") != command[1]))
+                                or (len(command) == 2 and not c._at_temperature(state, command[1])))
                 if entity and f"unavailable:{entity}" not in result and (mismatch or (requested and confirmed is not True)):
                     result[f"response:{key}"] = (
                         f"Команда для {label} не подтверждена состоянием устройства или датчиками. "
@@ -96,11 +101,13 @@ class ComfortNotifications:
             result["control_issue"] = "Управление ограничено: " + "; ".join(command_issues[:3])
         return result
 
-    async def async_update(self, now):
+    def enqueue(self, now):
+        """Collect alerts during control and let one background worker deliver them."""
         c = self.coordinator
         cfg = c.config
         if not cfg["notifications_enabled"]:
             self.pending.clear()
+            self.queue.clear()
             return
         service = cfg["notification_service"]
         if not valid_notification_service(service):
@@ -108,6 +115,9 @@ class ComfortNotifications:
             return
         conditions = self.conditions()
         self.pending = {key: started for key, started in self.pending.items() if key in conditions}
+        self.queue = {k: v for k, v in self.queue.items() if k in conditions}
+        if self.delivery_error:
+            c.issues.append(self.delivery_error)
         wall = time()
         for key, message in conditions.items():
             started = self.pending.setdefault(key, now)
@@ -117,14 +127,46 @@ class ComfortNotifications:
                 continue
             if now - self.attempted.get(key, float("-inf")) < 60:
                 continue
+            if key == self.sending or key in self.queue or len(self.queue) >= 32:
+                continue
             self.attempted[key] = now
+            self.queue[key] = message
+        if self.queue and (self.task is None or self.task.done()):
+            self.task = c.entry.async_create_background_task(
+                c.hass, self._deliver(service), "Apartment Comfort notifications", eager_start=False)
+
+    async def async_update(self, now):
+        """Queue and wait when the caller needs delivery to finish."""
+        self.enqueue(now)
+        if self.task is not None:
+            await self.task
+
+    async def async_close(self):
+        self.queue.clear()
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+
+    async def _deliver(self, service):
+        c = self.coordinator
+        cfg = c.config
+        while self.queue and c.active:
+            key = self.sending = next(iter(self.queue))
+            message = self.queue.pop(key)
             try:
-                await c.hass.services.async_call("notify", service.removeprefix("notify."), {
-                    "title": f"Apartment Comfort — {cfg['name']}",
-                    "message": message,
-                    "data": {"tag": f"{c.entry.entry_id}:{key}"},
-                }, blocking=True)
-            except (HomeAssistantError, TimeoutError, ValueError) as err:
-                c.issues.append(f"notifications: delivery failed ({type(err).__name__})")
+                async with asyncio.timeout(30):
+                    await c.hass.services.async_call("notify", service.removeprefix("notify."), {
+                        "title": f"Apartment Comfort — {cfg['name']}",
+                        "message": message,
+                        "data": {"tag": f"{c.entry.entry_id}:{key}"},
+                    }, blocking=True)
+            except (HomeAssistantError, TimeoutError, ValueError, OSError) as err:
+                self.delivery_error = f"notifications: delivery failed ({type(err).__name__})"
+                if c.active and self.delivery_error not in c.issues:
+                    c.issues.append(self.delivery_error)
             else:
-                self.sent[key] = wall
+                self.delivery_error = None
+                self.sent[key] = time()
+                c._save()
+            finally:
+                self.sending = None

@@ -80,6 +80,14 @@ class OptionsTests(unittest.TestCase):
         result = await self.flow.async_step_user({"kitchen_exhaust_entity": "switch.two"})
         self.assertEqual(result["errors"], {"base": "duplicate_devices"})
 
+    async def test_rejects_own_prediction_as_temperature_source(self):
+        own = SimpleNamespace(platform="apartment_comfort", config_entry_id="zone")
+        self.module.er.async_get = lambda hass: SimpleNamespace(
+            async_get=lambda entity: own if entity == "sensor.prediction" else None)
+        result = await self.flow.async_step_user({
+            "temperature_entity": "sensor.prediction", "period_entity": "input_select.period"})
+        self.assertEqual(result["errors"], {"base": "self_reference"})
+
     async def test_multiple_fans_cannot_overlap_other_entries(self):
         other = SimpleNamespace(entry_id="other", options={}, data={"radiator_fan_entity": ["fan.one", "fan.two"]})
         self.flow.hass.config_entries.async_entries = lambda domain: [self.flow.config_entry, other]

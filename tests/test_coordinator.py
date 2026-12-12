@@ -952,6 +952,29 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(thermostat.attributes["temperature"], 27)
         self.assertIn("climate.rad", self.c.owned)
 
+    async def test_falling_room_with_unreachable_valve_and_window(self):
+        self.entry.options = dict(self.entry.data, floor_entity="climate.floor", floor_enabled=True,
+                                  window_entity="binary_sensor.window", radiator_temperature_entity="sensor.rad",
+                                  control_enabled=True)
+        self.c = running_coordinator(self.hass, self.entry)
+        self.c.owned.add("climate.rad")
+        self.states["climate.rad"] = state("unavailable")
+        thermostat = self.states["climate.floor"] = state(
+            "off", hvac_modes=["off", "heat_cool"], temperature=35, min_temp=0, max_temp=90)
+        for minute in range(31):
+            self.states["sensor.room"].state = str(20 - minute / 100)
+            room = self.states["sensor.room"]
+            room.last_reported = room.last_updated + timedelta(minutes=minute)
+            with (patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=minute * 60),
+                  patch.object(dt_module, "utcnow", return_value=room.last_reported)):
+                await self.c.async_tick()
+            self.assertEqual(thermostat.state, "off" if minute < 30 else "heat_cool")
+        self.assertEqual(thermostat.attributes["temperature"], 27)
+        self.assertEqual(self.c.decision.reason, "falling_room_reserve")
+        self.states["sensor.room"].state = "unavailable"
+        await self.c.async_tick()
+        self.assertEqual(thermostat.state, "off")
+
     async def test_restart_retains_floor_runtime_limit(self):
         from time import time
         self.entry.options = self.entry.data | {"floor_entity": "climate.floor", "floor_enabled": True,
@@ -971,21 +994,10 @@ class AdapterTests(unittest.TestCase):
 
 
 def immediate_coroutine_test(test):
-    """These boundary doubles do not suspend; no Windows socketpair is needed.
-
-    Fail explicitly if a test starts requiring real event-loop scheduling.
-    Real HA lifecycle/concurrency testing must run inside HA, separately.
-    """
+    """Run the boundary doubles with real asyncio deadlines and task scheduling."""
     @wraps(test)
     def wrapped(self):
-        coro = test(self)
-        try:
-            coro.send(None)
-        except StopIteration:
-            return
-        finally:
-            coro.close()
-        raise AssertionError("Test suspended: use a real HA event loop for this scenario")
+        return asyncio.run(test(self))
     return wrapped
 
 

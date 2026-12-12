@@ -93,9 +93,14 @@ class ComfortSensor(ComfortEntity, SensorEntity):
                     "shower_airflow_percent": c.decision.shower_airflow_percent,
                     "exhaust_recommendations": c.decision.exhaust_recommendations}
         if self.key == "status":
-            return {"decision": asdict(c.decision), "inputs": asdict(c.inputs),
+            inputs = asdict(c.inputs)
+            # Do not cause Recorder writes for each second of report age.
+            inputs.pop("temperature_report_age", None)
+            inputs.pop("temperature_reported", None)
+            return {"decision": asdict(c.decision), "inputs": inputs,
                     "quality": c.quality.snapshot(), "command_confirmation": c.commands.snapshot(),
-                    "thermal_model": c.engine.model.rates,
+                    "thermal_model": c.current_model,
+                    "residual_rise_c": c.residual.credit,
                     "issues": c.issues, "floor_locked": c.engine.floor_locked,
                     "manual_hold": c.manual_hold,
                     "exhaust_holds": sorted(c.exhaust_holds),
@@ -112,5 +117,5 @@ class ComfortSensor(ComfortEntity, SensorEntity):
                     "assumption": "unchanged_devices_with_weather_temperature_delta",
                     "weather_temperature_delta": c.inputs.weather_temperature_delta,
                     "weather_condition": c.inputs.weather_condition,
-                    "coefficients": c.engine.model.rates}
+                    "coefficients": c.current_model}
         return {"period": c.inputs.period, "temporary": c.override is not None}

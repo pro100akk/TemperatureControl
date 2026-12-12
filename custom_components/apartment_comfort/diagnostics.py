@@ -14,6 +14,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
         for index, entity in enumerate(entity_ids(c.config, (role,)), 1):
             aliases[entity] = f"{role}[{index}]"
 
+    ordered = sorted(aliases, key=len, reverse=True)
+
     def anonymize(value):
         if isinstance(value, dict):
             return {anonymize(key): anonymize(item) for key, item in value.items()}
@@ -21,19 +23,21 @@ async def async_get_config_entry_diagnostics(hass, entry):
             return [anonymize(item) for item in value]
         if not isinstance(value, str):
             return value
-        for entity in sorted(aliases, key=len, reverse=True):
+        for entity in ordered:
             value = value.replace(entity, aliases[entity])
         return value
 
     return {
         "version": VERSION, "mode": c.mode,
         "debug_recording": c.debug.status,
+        "timings": c.timings.snapshot(),
+        "residual_heat": {"samples": len(c.residual.rises), "credit_c": c.residual.credit},
         "quality": anonymize(c.quality.snapshot()),
         "command_confirmation": anonymize(c.commands.snapshot()),
         "control_enabled": c.config["control_enabled"],
         "manual_hold": c.manual_hold,
         "controller": c.config["controller"],
-        "thermal_model": {anonymize(key): value for key, value in c.engine.model.rates.items()},
+        "thermal_model": {anonymize(key): dict(value) for key, value in c.engine.model.rates.items()},
         "forecast_status": c.forecast_status, "fan_status": c.fan_status,
         "radiator_command": c.radiator_command,
         "inputs": asdict(c.inputs),

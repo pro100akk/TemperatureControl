@@ -15,6 +15,7 @@ from .ventilation import speed_curve
 from .notifications import valid_notification_service
 
 POLICY_RANGES = {
+    "service_timeout_seconds": (5, 120, 1), "night_ramp_minutes": (0, 180, 5),
     "command_confirmation_seconds": (10, 300, 5), "command_failure_threshold": (1, 10, 1),
     "radiator_hot_delta": (0.5, 20, 0.1), "radiator_cold_delta": (0, 10, 0.1),
     "kitchen_airflow_percent": (1, 100, 1),
@@ -96,7 +97,7 @@ def schema_for(step, values):
             {"options": ["surface", "pipe"], "mode": "dropdown", "translation_key": "fan_temperature_source"})
         fields[probatio.Required("controller", default=values["controller"])] = selector.SelectSelector(
             {"options": ["hysteresis", "pi", "pid"], "mode": "dropdown"})
-        for key in ("control_enabled", "floor_enabled", "learning_enabled",
+        for key in ("control_enabled", "floor_enabled", "learning_enabled", "predictive_heating",
                     "heat_with_window_open", "radiator_compensation",
                     "kitchen_control_enabled", "shower_control_enabled", "kitchen_night_allowed"):
             fields[probatio.Required(key, default=values[key])] = selector.BooleanSelector()
@@ -136,6 +137,12 @@ class FlowMixin:
                     errors["base"] = "duplicate_devices"
                 registry = er.async_get(self.hass)
                 if any((registered := registry.async_get(e)) and registered.platform == DOMAIN for e in ids):
+                    errors["base"] = "self_reference"
+                if isinstance(self, config_entries.OptionsFlow) and any(
+                    (registered := registry.async_get(e)) and registered.platform == DOMAIN
+                    and registered.config_entry_id == self.config_entry.entry_id
+                    for e in entity_ids(self._values, SENSOR_FIELDS)
+                ):
                     errors["base"] = "self_reference"
                 for entry in self.hass.config_entries.async_entries(DOMAIN):
                     if isinstance(self, config_entries.OptionsFlow) and entry.entry_id == self.config_entry.entry_id:

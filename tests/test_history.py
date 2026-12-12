@@ -24,6 +24,16 @@ def recorded_cycle(engine, data, now, mode="heat"):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_checkpoint_retains_room_decline_before_floor_start(self):
+        engine = Engine({"floor_enabled": True, "floor_entity": "climate.floor",
+                         "pipe_temperature_entity": "sensor.pipe", "floor_delay_minutes": 10})
+        for minute in range(11):
+            data = Inputs(temperature=21 - minute * 0.03, period="day", window=None)
+            record = recorded_cycle(engine, data, minute * 60)
+        self.assertTrue(record["data"]["decision"]["floor"])
+        self.assertEqual(replay_cycle(record["data"])["differences"], {})
+        self.assertEqual(replay_cycle(Anonymizer().record(record)["data"])["differences"], {})
+
     def test_checkpoint_retains_airing_pause_and_integral_at_window_closure(self):
         engine = Engine({"controller": "pi", "heat_with_window_open": True, "kitchen_control_enabled": True})
         data = Inputs(temperature=21.5, period="day", outdoor_temperature=-2, co2=1500)

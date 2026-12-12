@@ -19,6 +19,7 @@ DEFAULTS = {
     **INFLUENCE_DEFAULTS,
     "debug_enabled": False, "debug_max_file_mb": 5, "debug_backup_count": 3,
     "command_confirmation_seconds": 60, "command_failure_threshold": 3,
+    "service_timeout_seconds": 30, "predictive_heating": False, "night_ramp_minutes": 0,
     "name": "Apartment Comfort",
     "morning_state": "morning", "day_state": "day", "evening_state": "evening",
     "pre_sleep_state": "pre_sleep", "night_state": "night", "pre_wake_state": "pre_wake",

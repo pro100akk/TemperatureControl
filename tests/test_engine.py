@@ -165,6 +165,38 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(self.evaluate(now=1900, temperature=21.8, heating_available=False).floor)
         self.assertFalse(self.evaluate(now=2000, temperature=22, heating_available=False).floor)
 
+    def test_falling_room_reserve_with_missing_surface_and_unknown_window(self):
+        self.engine.config.update(radiator_temperature_entity="sensor.surface", floor_max_minutes=10)
+        for minute in range(31):
+            d = self.evaluate(now=minute * 60, temperature=21 - minute / 100, window=None,
+                              heating_available=False)
+            self.assertEqual(d.floor, minute == 30)
+            self.assertFalse(d.radiator or d.fan_percent or d.cooling)
+        self.assertEqual(d.reason, "falling_room_reserve")
+        self.assertTrue(self.evaluate(now=2100, temperature=21.5, window=None).floor)
+        self.assertEqual(self.evaluate(now=2400, window=None).reason, "floor_runtime_limit")
+        self.assertTrue(self.engine.floor_locked)
+        self.assertFalse(self.evaluate(now=2500, temperature=22, window=None).floor)
+        self.assertFalse(self.engine.floor_locked)
+
+    def test_missing_pipe_with_available_radiator_requires_real_decline(self):
+        self.engine.config.update(pipe_temperature_entity="sensor.pipe", floor_delay_minutes=0)
+        for minute in range(15):
+            temp = 20.6 if minute in (10, 13, 14) else 21
+            d = self.evaluate(now=minute * 60, temperature=temp)
+            self.assertEqual(d.floor, minute == 14)
+        self.assertTrue(d.radiator)
+        self.assertFalse(self.evaluate(now=910, temperature=20.6, pipe_temperature=45).floor)
+
+    def test_missing_surface_never_bypasses_other_blocks(self):
+        self.engine.config.update(radiator_temperature_entity="sensor.surface", floor_delay_minutes=0)
+        for minute in range(11):
+            self.evaluate(now=minute * 60, temperature=21, window=None)
+        self.assertFalse(self.evaluate(now=1500, temperature=20, window=None).floor)
+        for minute in range(26, 40):
+            self.assertFalse(self.evaluate(now=minute * 60, temperature=20 - minute / 10, window=True).floor)
+        self.assertFalse(self.evaluate(now=2400, temperature=None, window=None).floor)
+
     def test_floor_disabled(self):
         self.engine.config["floor_enabled"] = False
         self.evaluate(heating_available=False)

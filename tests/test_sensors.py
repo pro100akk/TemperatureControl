@@ -60,7 +60,8 @@ class SensorTests(unittest.TestCase):
         for key in ("status", "predicted_temperature", "forecast_status"):
             sensor = self.module.ComfortSensor(self.c, key)
             attrs = sensor.extra_state_attributes
-            self.assertGreater(len(json.dumps(attrs).encode()), 16384)
+            self.assertLess(len(json.dumps(attrs).encode()), 16384)
+            self.assertNotIn("regime_399", json.dumps(attrs))
             recorded = {k: v for k, v in attrs.items() if k not in sensor._unrecorded_attributes}
             self.assertLess(len(json.dumps(recorded).encode()), 16384)
             self.assertIn("forecast_status" if key == "status" else "status", recorded)

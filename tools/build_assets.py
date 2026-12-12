@@ -9,6 +9,9 @@ COMPONENT = ROOT / "custom_components" / "apartment_comfort"
 
 LABELS = {
     "command_confirmation_seconds": ("Command confirmation timeout (seconds)", "Ожидание подтверждения команды (секунды)"),
+    "service_timeout_seconds": ("Appliance service timeout (seconds)", "Тайм-аут вызова сервиса прибора (секунды)"),
+    "night_ramp_minutes": ("Lower the pre-sleep target to the night target over this many minutes (0 disables)", "Плавное снижение цели перед сном до ночной (минуты, 0 отключает)"),
+    "predictive_heating": ("Stop radiator early using learned warming and residual heat", "Заранее отключать радиатор по обученному прогнозу и остаточному теплу"),
     "command_failure_threshold": ("Consecutive command failures before warning", "Число последовательных ошибок команд до предупреждения"),
     "debug_enabled": ("Enable debug recording", "Включить запись отладки"),
     "debug_max_file_mb": ("Maximum file size (MiB)", "Максимальный размер файла (МиБ)"),
@@ -115,7 +118,7 @@ ERRORS = {
     "invalid_controller": ("Select hysteresis, pi or pid.", "Выберите hysteresis, pi или pid."),
     "unique_periods": ("Provide six distinct nonempty period states.", "Укажите шесть различных непустых состояний периодов."),
     "duplicate_devices": ("An appliance cannot occupy multiple roles.", "Один прибор нельзя назначить нескольким ролям."),
-    "self_reference": ("Do not select an Apartment Comfort thermostat as an appliance.", "Нельзя выбрать виртуальный термостат Apartment Comfort как прибор."),
+    "self_reference": ("Do not use this zone’s sensors as inputs or Apartment Comfort thermostats as appliances.", "Нельзя выбрать собственный датчик зоны как источник данных или виртуальный термостат Apartment Comfort как прибор."),
     "device_in_use": ("An appliance is already assigned to another zone.", "Прибор уже назначен другой зоне этой интеграции."),
     "invalid_thresholds": ("Clear thresholds must be below high thresholds.", "Пороги нормализации должны быть ниже порогов включения."),
 }
@@ -276,7 +279,10 @@ def build_archive():
         for path in sorted(COMPONENT.rglob("*")):
             if path.is_file() and path.suffix in (".py", ".json") and "__pycache__" not in path.parts:
                 archive.write(path, path.relative_to(ROOT).as_posix())
-        for path in [ROOT / "README.md", ROOT / "LICENSE", *sorted((ROOT / "docs").glob("*.md"))]:
+        # Local incident reviews can include private household history.
+        docs = [path for path in sorted((ROOT / "docs").glob("*.md"))
+                if not path.name.startswith("LOG_REVIEW_")]
+        for path in [ROOT / "README.md", ROOT / "LICENSE", *docs]:
             if path.exists():
                 archive.write(path, path.relative_to(ROOT).as_posix())
         archive.write(ROOT / "tools/history.py", "tools/history.py")

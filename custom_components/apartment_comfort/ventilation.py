@@ -1,5 +1,6 @@
 """Calibrated command/airflow mapping; airflow is not electrical power."""
 
+from functools import lru_cache
 from math import isfinite
 
 
@@ -20,6 +21,7 @@ def supported_percentage(requested, maximum, step, previous=None):
     return chosen
 
 
+@lru_cache(maxsize=32)
 def speed_curve(value):
     points = [tuple(float(v.strip()) for v in item.split(":")) for item in value.split(",")]
     if (len(points) < 2 or any(len(p) != 2 for p in points)
@@ -27,7 +29,7 @@ def speed_curve(value):
             or any(not 0 <= v <= 100 for p in points for v in p)
             or any(a[0] >= b[0] or a[1] >= b[1] for a, b in zip(points, points[1:]))):
         raise ValueError("Expected increasing command:airflow points from 0:0 to 100:100")
-    return points
+    return tuple(points)
 
 
 def interpolate(value, points, inverse=False):

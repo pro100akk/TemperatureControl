@@ -39,6 +39,11 @@ class Inputs:
     weather_condition: str | None = None
     weather_temperature_delta: float = 0.0
     shower_airflow: float | None = None
+    temperature_reported: float | None = None
+    temperature_report_age: float | None = None
+    pre_sleep_minutes: float | None = None
+    forecast_ready: bool = False
+    residual_rise: float | None = None
 
 
 @dataclass
@@ -72,6 +77,9 @@ class Engine:
         self.cooling = False
         self.deficit_since: float | None = None
         self.floor_since: float | None = None
+        self.room_samples: list[tuple[float, float]] = []
+        self.coast_until = None
+        self.coast_target = None
         self.floor_locked = False
         self.fan_ramp = None
         self.airing_stage = "normal"
@@ -167,11 +175,71 @@ class Engine:
         elif decision.exhaust_recommendations:
             decision.recommendation = "check_ventilation"
 
+    def _room_falling(self, data, now, mode, target):
+        """Compare actual room readings, independent of schedule and PID changes."""
+        c = self.config
+        samples = self.room_samples
+        missing = ((c.get("radiator_temperature_entity") and data.radiator_temperature is None)
+                   or (c.get("pipe_temperature_entity") and data.pipe_temperature is None))
+        if (mode != "heat" or target is None or data.temperature is None
+                or not isfinite(data.temperature) or not missing
+                or not c["floor_enabled"] or not c.get("floor_entity")
+                or (data.window is True and not c["heat_with_window_open"])):
+            samples.clear()
+            return False
+        # HA reports may be much less frequent than the 30-second watchdog.
+        # Historical checkpoints without a report timestamp use the cycle clock.
+        stamp = data.temperature_reported if data.temperature_reported is not None else now
+        if samples and not 0 <= stamp - samples[-1][0] <= 300:
+            samples.clear()
+        while samples and stamp - samples[0][0] > 2700:
+            samples.pop(0)
+        if not samples or stamp - samples[-1][0] >= 60:
+            samples.append((stamp, data.temperature))
+        # Once started, let the floor arrest the decline without short cycling.
+        if self.floor_since is not None:
+            return True
+        if data.temperature_report_age is not None and data.temperature_report_age > 300:
+            return False
+        if len(samples) < 4 or samples[-1][0] - samples[0][0] < 600:
+            return False
+        # Require two readings at each end so one noisy sample cannot trigger heat.
+        start = min(samples[0][1], samples[1][1])
+        recent = max(samples[-2][1], samples[-1][1], data.temperature)
+        return start - recent >= 0.2 - 1e-9
+
+    def _reserve(self, d, error, now, outage, falling):
+        c = self.config
+        if error <= 0 or (error + 1e-9 < c["floor_deficit"] and self.floor_since is None):
+            self.deficit_since = None
+            return
+        if self.deficit_since is None:
+            self.deficit_since = now
+        if ((outage or falling) and c["floor_enabled"] and c.get("floor_entity")
+                and now - self.deficit_since >= c["floor_delay_minutes"] * 60
+                and not self.floor_locked):
+            if self.floor_since is None:
+                self.floor_since = now
+            if now - self.floor_since < c["floor_max_minutes"] * 60:
+                d.floor = True
+                d.status = "backup_heating"
+                d.reason = "confirmed_outage_reserve" if outage else "falling_room_reserve"
+            else:
+                self.floor_locked = True
+                d.reason = "floor_runtime_limit"
+        elif not d.radiator and d.status != "blocked":
+            d.reason = "reserve_wait_or_disabled"
+
     def evaluate(self, data: Inputs, now: float, mode: str = "heat",
                  override: float | None = None, *,
                  predicted_temperature: float | None = None) -> Decision:
         c = self.config
         target = self.target(data.period, override)
+        if (mode == "heat" and override is None and target is not None
+                and data.period == c["pre_sleep_state"] and c["night_ramp_minutes"] > 0
+                and data.pre_sleep_minutes is not None and c["night_temperature"] < target):
+            fraction = max(0, min(1, data.pre_sleep_minutes / c["night_ramp_minutes"]))
+            target = round(target + (c["night_temperature"] - target) * fraction, 1)
         d = Decision(target, "idle", "within_band", predicted_temperature=predicted_temperature)
         stage = self._airing_stage(data, target)
         self._air(data, d, cold_room=stage == "paused" and data.temperature is not None)
@@ -183,7 +251,7 @@ class Engine:
                     and isfinite(data.outdoor_temperature)
                     and data.outdoor_temperature < target
                     and data.outdoor_temperature < data.temperature - c["cooling_margin"])
-        upper_edge = target + c["deadband"] if target is not None else None
+        upper_edge = target + c["deadband"] - 1e-9 if target is not None else None
         gentle_cooling = (cold_air and data.window is True
                           and data.temperature > c["window_min_temperature"]
                           and self.target(data.period, None) is not None
@@ -222,6 +290,7 @@ class Engine:
                 d.recommendation = "close_window_cold"
         if d.shower_requested:
             d.shower_airflow_percent = c["airing_airflow_limit"] if d.airing_stage == "limited" else 100
+        falling = self._room_falling(data, now, mode, target)
         if mode == "off":
             d.status, d.reason = "off", "disabled_by_user"
         elif data.temperature is None or not isfinite(data.temperature):
@@ -230,10 +299,22 @@ class Engine:
             d.status, d.reason = "blocked", "unknown_day_period"
         elif data.window is None:
             d.status, d.reason = "blocked", "window_state_unknown"
+            # Unknown window still inhibits the radiator, fan and AC.
+            if mode == "heat" and self.room_samples:
+                self.coast_until = self.coast_target = None
+                self.heating = self.cooling = False
+                self.fan_ramp = None
+                self.pid.reset()
+                if data.temperature >= target:
+                    self.floor_locked = False
+                self._reserve(d, target - data.temperature, now, False, falling)
+                if not d.floor:
+                    self.floor_since = None
+                return d
         elif data.window and not (mode == "heat" and c["heat_with_window_open"]):
             d.status, d.reason = "ventilating", "window_open"
         else:
-            error = target - data.temperature
+            error = round(target - data.temperature, 9)
             band = c["deadband"]
             if error >= band:
                 self.heating = True
@@ -257,6 +338,27 @@ class Engine:
                 self.pid.reset()
                 d.actuator_target = target
                 d.demand_percent = 100.0 if (self.heating if mode == "heat" else self.cooling) else 0.0
+            # Only coast inside the comfort band. The forecast assumes continuous
+            # operation, so cap the credit by measured post-shutdown warming.
+            eligible = (c["predictive_heating"] and c["learning_enabled"]
+                        and mode == "heat" and data.window is False
+                        and data.heating_available is not False and c.get("radiator_entity")
+                        and 0 < error < band and self.floor_since is None)
+            if self.coast_until is not None:
+                if not eligible or self.coast_target != target or now >= self.coast_until:
+                    if eligible and self.coast_target == target and c["controller"] == "hysteresis":
+                        self.heating = True
+                        d.demand_percent = 100.0
+                    self.coast_until = self.coast_target = None
+            elif (eligible and self.heating and data.radiator_heating is True and data.forecast_ready
+                  and predicted_temperature is not None and predicted_temperature >= target
+                  and data.residual_rise is not None and data.residual_rise >= error):
+                self.coast_until, self.coast_target = now + 600, target
+            if self.coast_until is not None:
+                self.heating = False
+                self.pid.reset()
+                d.demand_percent = 0.0
+                d.reason = "residual_heat"
             if mode == "heat" and self.heating:
                 d.radiator = bool(c.get("radiator_entity")) and data.heating_available is not False
                 if d.radiator:
@@ -292,26 +394,8 @@ class Engine:
                         if compensate:
                             d.fan_percent = int(min(maximum, d.fan_percent + c["airing_fan_boost"]))
                         d.fan_reason = "requested" if d.fan_percent else "speed_limit_zero"
-                if error >= c["floor_deficit"] or (self.floor_since is not None and error > 0):
-                    if self.deficit_since is None:
-                        self.deficit_since = now
-                    delay_elapsed = now - self.deficit_since >= c["floor_delay_minutes"] * 60
-                    # v0.1: only confirmed outage (or no radiator), not speculative insufficiency.
-                    reserve_needed = data.heating_available is False or not c.get("radiator_entity")
-                    if (reserve_needed and c["floor_enabled"] and c.get("floor_entity")
-                            and delay_elapsed and not self.floor_locked):
-                        if self.floor_since is None:
-                            self.floor_since = now
-                        if now - self.floor_since < c["floor_max_minutes"] * 60:
-                            d.floor = True
-                            d.status, d.reason = "backup_heating", "confirmed_outage_reserve"
-                        else:
-                            self.floor_locked = True
-                            d.reason = "floor_runtime_limit"
-                    elif not d.radiator:
-                        d.reason = "reserve_wait_or_disabled"
-                else:
-                    self.deficit_since = None
+                outage = data.heating_available is False or not c.get("radiator_entity")
+                self._reserve(d, error, now, outage, falling)
             elif mode == "cool" and self.cooling and c.get("ac_entity"):
                 d.cooling = True
                 d.status, d.reason = "cooling", "above_target"
@@ -331,6 +415,7 @@ class Engine:
                 self.fan_ramp = None
             return d
         self.heating = self.cooling = False
+        self.coast_until = self.coast_target = None
         self.fan_ramp = None
         self.pid.reset()
         self.deficit_since = self.floor_since = None

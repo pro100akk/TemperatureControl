@@ -18,7 +18,7 @@ class CommandMonitor:
         self.stats = {}
         self.sequence = 0
 
-    def begin(self, entity, service, payload, now):
+    def begin(self, entity, service, payload, now, *, after_report=None, ceiling=None):
         key = (entity, service)
         # Opposite requests supersede pending confirmations, not device failures.
         conflicts = {"turn_off": ("turn_on", "set_percentage"),
@@ -31,7 +31,8 @@ class CommandMonitor:
         if previous and previous["payload"] == payload:
             return previous["id"]  # Retries must not move the confirmation deadline.
         self.sequence += 1
-        self.pending[key] = {"id": self.sequence, "payload": dict(payload), "started": now}
+        self.pending[key] = {"id": self.sequence, "payload": dict(payload), "started": now,
+                             "after_report": after_report, "ceiling": ceiling}
         self.stats.setdefault(entity, {
             "confirmed": 0, "timeouts": 0, "service_errors": 0,
             "consecutive_failures": 0, "latency_total_seconds": 0.0,
@@ -53,7 +54,7 @@ class CommandMonitor:
             return state.state == payload.get("hvac_mode")
         if service == "set_temperature":
             actual, expected = attrs.get("temperature"), payload.get("temperature")
-            return number(actual) and number(expected) and abs(actual - expected) <= 0.05
+            return number(actual) and number(expected) and abs(actual - expected) <= 0.05 + 1e-9
         if service == "set_percentage":
             actual, expected = attrs.get("percentage"), payload.get("percentage")
             return (number(actual) and number(expected) and abs(actual - expected) <= 1
@@ -90,7 +91,11 @@ class CommandMonitor:
     def check(self, states, now):
         events = []
         for key, pending in list(self.pending.items()):
-            if self.matches(key[1], pending["payload"], states.get(key[0])):
+            state = states.get(key[0])
+            if (self.matches(key[1], pending["payload"], state)
+                    and (pending["ceiling"] is None or state.attributes["temperature"] <= pending["ceiling"])
+                    and (pending["after_report"] is None
+                         or state.last_reported.timestamp() > pending["after_report"])):
                 events.append(self._finish(key, now, "confirmed"))
             elif now - pending["started"] >= self.timeout:
                 events.append(self._finish(key, now, "timeouts"))
@@ -130,6 +135,26 @@ class QualityMetrics:
         self.forecast_count = 0
         self.forecast_error = 0.0
         self.forecast_discarded = 0
+        self.controllers = {}
+        self.controller_revision = 0
+        self.last_controller = None
+
+    def restore_controllers(self, rows):
+        if not isinstance(rows, dict):
+            return
+        for key in ("pi", "pid", "hysteresis"):
+            row = rows.get(key)
+            if (isinstance(row, dict) and all(number(row.get(field)) and row[field] >= 0
+                    for field in ("seconds", "absolute", "squared", "in_band", "overheat"))):
+                self.controllers[key] = dict(row)
+
+    def controller_summary(self):
+        return {key: {"observed_minutes": round(row["seconds"] / 60, 2),
+                      "mae_c": round(row["absolute"] / row["seconds"], 3),
+                      "rmse_c": round((row["squared"] / row["seconds"]) ** 0.5, 3),
+                      "in_band_percent": round(100 * row["in_band"] / row["seconds"], 1),
+                      "overheat_minutes": round(row["overheat"] / 60, 2)}
+                for key, row in self.controllers.items() if row["seconds"]}
 
     def device(self, entity, state):
         value = state.state if state else None
@@ -140,7 +165,7 @@ class QualityMetrics:
         self.device_states[entity] = value
 
     def observe(self, now, temperature, target, deadband, active, predicted, horizon, context,
-                *, window=None, ventilating=False):
+                *, window=None, ventilating=False, controller=None):
         if self.started is None:
             self.started = now
         self.latest = now
@@ -158,7 +183,7 @@ class QualityMetrics:
             self.previous_window = None
         valid = active and number(temperature) and number(target)
         if valid:
-            error = temperature - target
+            error = round(temperature - target, 9)
             if self.previous is not None:
                 then, old_error, old_band, old_target = self.previous
                 elapsed = now - then
@@ -167,8 +192,18 @@ class QualityMetrics:
                     self.absolute_error += abs(old_error) * elapsed
                     self.squared_error += old_error ** 2 * elapsed
                     self.overheat_seconds += elapsed if old_error > old_band else 0
+                    if controller is not None and controller == self.last_controller:
+                        row = self.controllers.setdefault(controller, dict.fromkeys(
+                            ("seconds", "absolute", "squared", "in_band", "overheat"), 0.0))
+                        row["seconds"] += elapsed
+                        row["absolute"] += abs(old_error) * elapsed
+                        row["squared"] += old_error ** 2 * elapsed
+                        row["in_band"] += elapsed if abs(old_error) <= old_band else 0
+                        row["overheat"] += elapsed if old_error > old_band else 0
+                        self.controller_revision += 1
             self.max_overshoot = max(self.max_overshoot, error)
             self.previous = (now, error, deadband, target)
+            self.last_controller = controller
         else:
             self.previous = None
         if context != self.forecast_context or not number(temperature):
@@ -190,6 +225,7 @@ class QualityMetrics:
     def snapshot(self):
         hours = (self.latest - self.started) / 3600 if self.started is not None else 0
         return {
+            "by_controller": self.controller_summary(),
             "scope": "since_reload", "observed_minutes": round(self.seconds / 60, 2),
             "by_window": {group: {"observed_minutes": round(seconds / 60, 2),
                                   "in_band_minutes": round(self.in_band_seconds[group] / 60, 2),
@@ -206,3 +242,25 @@ class QualityMetrics:
                                if self.forecast_count else None),
             "forecast_samples": self.forecast_count, "forecast_discarded": self.forecast_discarded,
         }
+
+
+class Timings:
+    """Bounded samples in milliseconds for diagnostics, outside entity attributes."""
+
+    def __init__(self):
+        self.samples = {}
+
+    def add(self, name, seconds):
+        if name not in self.samples:
+            self.samples[name] = deque(maxlen=256)
+        self.samples[name].append(max(0, seconds) * 1000)
+
+    def snapshot(self):
+        result = {}
+        for name, samples in self.samples.items():
+            values = sorted(samples)
+            n = len(values)
+            result[name] = {"samples": n, "last_ms": round(samples[-1], 3),
+                            "median_ms": round((values[(n - 1) // 2] + values[n // 2]) / 2, 3),
+                            "p95_ms": round(values[(95 * n - 1) // 100], 3)}
+        return result

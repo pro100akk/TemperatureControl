@@ -12,6 +12,7 @@ class ThermalModel:
 
     def __init__(self):
         self.rates = {}
+        self.revision = 0
         self.sample = None
         self.current = None
 
@@ -52,6 +53,7 @@ class ThermalModel:
             self.current = None
             return
         row = self.rates.get(regime)
+        self.revision += 1
         if row is None or abs(old_outdoor - row["outdoor"]) > 3:
             self.rates[regime] = dict(rate=rate, count=1, mae=0.0, outdoor=old_outdoor)
             return
@@ -118,6 +120,47 @@ class ThermalModel:
                 rate += max(0, data.computer_power) / 1000 * config["computer_degrees_per_kwh"]
         rate += exchange * data.weather_temperature_delta / 2
         return round(temperature + max(-12, min(12, rate)) * hours, 2), "estimated"
+
+
+class ResidualHeat:
+    """Track the peak rise in the ten minutes following a confirmed valve stop."""
+
+    def __init__(self):
+        self.rises = []
+        self.sample = None
+
+    def restore(self, rows):
+        if isinstance(rows, list):
+            self.rises = [v for v in rows[-12:] if type(v) in (float, int) and 0 <= v <= 1]
+
+    def start(self, data, now):
+        if data.radiator_heating is True and data.temperature is not None:
+            self.sample = (now, data.temperature, data.temperature, data.temperature_reported, 0)
+
+    def observe(self, data, now, valid):
+        if self.sample is None:
+            return
+        started, base, peak, stamp, count = self.sample
+        if (not valid or data.temperature is None or data.window is not False
+                or data.cooking or data.shower_exhaust or data.kitchen_exhaust
+                or data.floor_heating or data.ac_cooling or not 0 <= now - started <= 720):
+            self.sample = None
+            return
+        if data.temperature_reported != stamp:
+            count += 1
+            peak = max(peak, data.temperature)
+            stamp = data.temperature_reported
+        if now - started < 600:
+            self.sample = (started, base, peak, stamp, count)
+            return
+        self.sample = None
+        if count >= 2 and peak - base <= 1:
+            self.rises = (self.rises + [round(peak - base, 3)])[-12:]
+
+    @property
+    def credit(self):
+        # A low quartile limits the effect of unusually warm days.
+        return sorted(self.rises)[len(self.rises) // 4] if len(self.rises) >= 3 else None
 
 
 class PID:
