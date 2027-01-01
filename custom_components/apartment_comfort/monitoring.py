@@ -17,8 +17,11 @@ class CommandMonitor:
         self.pending = {}
         self.stats = {}
         self.sequence = 0
+        self.failures = {}
+        self.health = {}
 
-    def begin(self, entity, service, payload, now, *, after_report=None, ceiling=None):
+    def begin(self, entity, service, payload, now, *, after_report=None, ceiling=None,
+              report=None, shutdown=False):
         key = (entity, service)
         # Opposite requests supersede pending confirmations, not device failures.
         conflicts = {"turn_off": ("turn_on", "set_percentage"),
@@ -32,6 +35,7 @@ class CommandMonitor:
             return previous["id"]  # Retries must not move the confirmation deadline.
         self.sequence += 1
         self.pending[key] = {"id": self.sequence, "payload": dict(payload), "started": now,
+                             "report": report, "shutdown": shutdown,
                              "after_report": after_report, "ceiling": ceiling}
         self.stats.setdefault(entity, {
             "confirmed": 0, "timeouts": 0, "service_errors": 0,
@@ -69,18 +73,56 @@ class CommandMonitor:
             return state.state == "on"
         return False
 
+    def recovered(self, entity):
+        """Clear an active warning even if the device reported after timeout."""
+        self.failures.pop(entity, None)
+        if entity in self.stats:
+            self.stats[entity]["consecutive_failures"] = 0
+
+    def update_health(self, entities, states):
+        for entity in entities:
+            state = states.get(entity)
+            failure = self.failures.get(entity)
+            previous = self.health.get(entity, "normal")
+            if not state or state.state in ("unknown", "unavailable"):
+                status = "lost"
+            elif failure:
+                report = failure["report"]
+                fresh = report is not None and state.last_reported.timestamp() > report
+                if (fresh and self.matches(failure["service"], failure["payload"], state)
+                        and (failure["ceiling"] is None or state.attributes["temperature"] <= failure["ceiling"])
+                        and not any(key[0] == entity for key in self.pending)):
+                    self.recovered(entity)
+                    status = "recovering"
+                elif self.stats[entity]["consecutive_failures"] >= self.failure_threshold:
+                    status = "lost"
+                else:
+                    status = "unstable"
+            else:
+                status = "recovering" if previous in ("lost", "unstable") else "normal"
+            self.health[entity] = status
+
+    def delay_adjustment(self, entity, service, now):
+        failure = self.failures.get(entity)
+        if not failure or failure["shutdown"] or failure["service"] != service:
+            return False
+        count = self.stats[entity]["consecutive_failures"]
+        seconds = 30 if count < self.failure_threshold else min(300, 60 * 2 ** min(3, count - self.failure_threshold))
+        return now - failure["at"] < seconds
+
     def _finish(self, key, now, outcome):
         pending = self.pending.pop(key)
         stats = self.stats[key[0]]
         stats[outcome] += 1
         elapsed = max(0, now - pending["started"])
         if outcome == "confirmed":
-            stats["consecutive_failures"] = 0
+            self.recovered(key[0])
             stats["latency_total_seconds"] += elapsed
             stats["last_latency_seconds"] = elapsed
             stats["max_latency_seconds"] = max(stats["max_latency_seconds"], elapsed)
         else:
             stats["consecutive_failures"] += 1
+            self.failures[key[0]] = dict(pending, service=key[1], at=now)
         return {"entity_id": key[0], "service": key[1], "command_id": pending["id"],
                 "outcome": outcome, "latency_seconds": round(elapsed, 3)}
 
@@ -131,6 +173,7 @@ class QualityMetrics:
         self.device_states = {}
         self.forecasts = deque(maxlen=120)
         self.last_forecast = None
+        self.last_forecast_report = None
         self.forecast_context = None
         self.forecast_count = 0
         self.forecast_error = 0.0
@@ -165,7 +208,7 @@ class QualityMetrics:
         self.device_states[entity] = value
 
     def observe(self, now, temperature, target, deadband, active, predicted, horizon, context,
-                *, window=None, ventilating=False, controller=None):
+                *, window=None, ventilating=False, controller=None, reported=None, age=None):
         if self.started is None:
             self.started = now
         self.latest = now
@@ -210,14 +253,20 @@ class QualityMetrics:
             self.forecast_discarded += len(self.forecasts)
             self.forecasts.clear()
             self.forecast_context = context
+        fresh = reported is None or (reported != self.last_forecast_report and 0 <= (age or 0) <= 60)
+        issue_forecast = fresh
+        self.last_forecast_report = reported
         while self.forecasts and self.forecasts[0][0] <= now:
+            if now - self.forecasts[0][0] <= 60 and not fresh:
+                break
             due, forecast = self.forecasts.popleft()
-            if now - due <= 60 and number(temperature):
+            if now - due <= 60 and number(temperature) and fresh:
                 self.forecast_count += 1
                 self.forecast_error += abs(temperature - forecast)
+                fresh = reported is None
             else:
                 self.forecast_discarded += 1
-        if (number(temperature) and number(predicted)
+        if (issue_forecast and number(temperature) and number(predicted)
                 and (self.last_forecast is None or now - self.last_forecast >= 60)):
             self.forecasts.append((now + horizon * 60, predicted))
             self.last_forecast = now

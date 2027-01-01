@@ -4,7 +4,8 @@ Thermal coefficients are observed net temperature rates, not appliance power.
 No experiments or actuator commands are performed by the learner.
 """
 
-from math import isfinite
+from math import ceil, isfinite
+from statistics import median
 
 
 class ThermalModel:
@@ -15,6 +16,7 @@ class ThermalModel:
         self.revision = 0
         self.sample = None
         self.current = None
+        self.last_report = None
 
     def restore(self, saved):
         if not isinstance(saved, dict):
@@ -29,13 +31,24 @@ class ThermalModel:
                     and 1 <= row["count"] <= 100000 and -60 <= row["outdoor"] <= 60):
                 self.rates[key] = dict(row)
 
-    def observe(self, temperature, outdoor, regime, now, enabled=True):
+    def observe(self, temperature, outdoor, regime, now, enabled=True, *, reported=None, age=None):
         valid = (enabled and regime is not None and temperature is not None
                  and outdoor is not None and isfinite(temperature) and isfinite(outdoor))
+        if age is not None and not 0 <= age <= 300:
+            valid = False
         self.current = regime if valid else None
+        if self.sample and regime != self.sample[3]:
+            self.sample = None
         if not valid:
             self.sample = None
+            if reported is not None:
+                self.last_report = reported
             return
+        if reported is not None:
+            # A watchdog tick or a change to another entity is not a measurement.
+            if self.last_report == reported:
+                return
+            self.last_report = now = reported
         previous = self.sample
         if previous is None:
             self.sample = (now, temperature, outdoor, regime)
@@ -85,6 +98,32 @@ class ThermalModel:
             return None
         row = self.rates[self.current]
         return round(temperature + row["rate"] * minutes / 60, 2)
+
+    def warmup_minutes(self, data, config):
+        """Use comparable radiator-only intervals, excluding concurrent heat sources."""
+        if (not config["learning_enabled"] or data.outdoor_temperature is None
+                or data.temperature is None or (data.temperature_report_age or 0) > 300):
+            return None
+        rates = []
+        for key, row in self.rates.items():
+            parts = key.split("|")
+            if parts[0] not in ("radiator", "radiator_fan"):
+                continue
+            if any(k in parts for k in ("w=True", "s=True", "cook=True")):
+                continue
+            if any(p.startswith("k=") and p != "k=0" for p in parts):
+                continue
+            limit = config["night_fan_percent"]
+            if parts[0] == "radiator_fan" and (not limit or ("speed=high" in parts and limit <= 66)
+                                              or ("speed=medium" in parts and limit <= 33)):
+                continue
+            if (row["count"] >= 12 and row["mae"] <= 1.5 and row["rate"] > 0
+                    and abs(row["outdoor"] - data.outdoor_temperature) <= 3):
+                rates.append(row["rate"])
+        if not rates:
+            return None
+        deficit = max(0, config["morning_temperature"] - data.temperature)
+        return ceil(60 * deficit / median(rates))
 
     def estimate(self, data, minutes, config):
         """Always estimate with a room reading; mark untrained assumptions explicitly."""

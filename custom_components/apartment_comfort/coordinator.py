@@ -3,7 +3,7 @@
 import asyncio
 from bisect import bisect_left
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as wall_time
 import logging
 from math import ceil, floor, isfinite
 from time import monotonic, perf_counter, time
@@ -22,8 +22,10 @@ from .engine import Engine, Inputs
 from .ventilation import speed_curve, interpolate, supported_percentage
 from .notifications import ComfortNotifications
 from .debug_recorder import DebugRecorder, state_snapshot
-from .monitoring import CommandMonitor, QualityMetrics, Timings
+from .monitoring import CommandMonitor, QualityMetrics, Timings, number
 from .replay import checkpoint
+from .trends import VentilationTrends
+from .daily import DailyReports
 
 _LOGGER = logging.getLogger(__name__)
 WEATHER_TIMEOUT_SECONDS = 30
@@ -39,8 +41,10 @@ class ComfortCoordinator(DataUpdateCoordinator):
         self.commands = CommandMonitor(self.config["command_confirmation_seconds"],
                                        self.config["command_failure_threshold"])
         self.quality = QualityMetrics()
+        self.daily = DailyReports()
         self.engine = Engine(self.config)
         self.residual = ResidualHeat()
+        self.ventilation = VentilationTrends()
         self.timings = Timings()
         self._stop_times = {}
         self._event_at = None
@@ -73,9 +77,11 @@ class ComfortCoordinator(DataUpdateCoordinator):
         self.issues = []
         self.regime_reason = "operating_state_unknown"
         self.radiator_command = {}
+        self._standby_report = None
         self.radiator_heat_state = None
         self.notifications = ComfortNotifications(self)
         self.manual_hold = False
+        self.interlock = None
         self.active = False
         self.exhaust_holds = set()
         self.exhaust_expected = {}
@@ -98,6 +104,10 @@ class ComfortCoordinator(DataUpdateCoordinator):
             self.engine.model.restore(saved.get("thermal_model"))
             self.residual.restore(saved.get("residual_rises"))
             self.quality.restore_controllers(saved.get("controllers"))
+            self.daily.restore(saved.get("daily"))
+            if saved.get("kp_basis") != self._kp_basis():
+                for row in self.daily.days.values():
+                    row["confirmed_deficit"] = 0
         self.mode = saved.get("mode", "heat")
         if self.mode not in ("off", "heat", "cool"):
             self.mode = "off"
@@ -133,13 +143,20 @@ class ComfortCoordinator(DataUpdateCoordinator):
             "floor_started_at": self._floor_started_at,
             "pending_starts": dict(self._pending_starts),
             "controllers": {k: dict(v) for k, v in self.quality.controllers.items()},
+            "daily": self.daily.snapshot(),
+            "kp_basis": self._kp_basis(),
             "residual_rises": list(self.residual.rises),
         }
+
+    def _kp_basis(self):
+        return {key: self.config[key] for key in ("controller", "pid_kp", "pid_ki", "pid_kd",
+                                                 "pid_max_offset", "deadband", "adaptive_kp")}
 
     def _model_sources(self):
         """Changing sensors/appliances invalidates coefficients from the old room setup."""
         return {key: self.config.get(key) for key in (
-            *SENSOR_FIELDS, *ACTUATOR_FIELDS, "kitchen_speed_curve",
+            *(k for k in SENSOR_FIELDS if k not in ("wake_time_entity", "bedtime_entity")),
+            *ACTUATOR_FIELDS, "kitchen_speed_curve",
             *INFLUENCE_DEFAULTS, "radiator_hot_delta", "radiator_cold_delta")}
 
     def _storage_key(self):
@@ -157,11 +174,12 @@ class ComfortCoordinator(DataUpdateCoordinator):
 
     def _save(self):
         key = self._storage_key()
-        if (key == self._saved_key and (self._saved_quality == self.quality.controller_revision
+        revision = (self.quality.controller_revision, self.daily.revision)
+        if (key == self._saved_key and (self._saved_quality == revision
                                       or monotonic() - self._quality_saved_at < 900)):
             return
         self.store.async_delay_save(self._snapshot, 1)
-        self._mark_saved(key, self.quality.controller_revision)
+        self._mark_saved(key, revision)
 
     def _ids(self, fields):
         # Bindings are immutable between start and options-triggered reload.
@@ -209,7 +227,8 @@ class ComfortCoordinator(DataUpdateCoordinator):
         old = event.data.get("old_state")
         entity = event.data["entity_id"]
         if entity in (self.config.get("window_entity"), self.config.get("temperature_entity"),
-                      self.config.get("period_entity"), self.config.get("heating_available_entity")):
+                      self.config.get("period_entity"), self.config.get("heating_available_entity"),
+                      self.config.get("wake_time_entity")):
             unsafe = (not new or new.state in ("unknown", "unavailable")
                       or (entity == self.config.get("window_entity") and new.state == "on"))
             self._invalidate(urgent=unsafe)
@@ -278,6 +297,8 @@ class ComfortCoordinator(DataUpdateCoordinator):
         self.last_commands.pop(entity, None)
         if not keep_failure:
             self.failed_commands.pop(entity, None)
+        if entity == self.config.get("radiator_entity"):
+            self._standby_report = None
         if entity == self.config.get("floor_entity"):
             self._floor_started_at = None
             self.engine.floor_since = None
@@ -460,6 +481,53 @@ class ComfortCoordinator(DataUpdateCoordinator):
             return True
         return None
 
+    def _local_now(self):
+        now = dt_util.utcnow()
+        return dt_util.as_local(now) if hasattr(dt_util, "as_local") else now
+
+    def _next_time(self, key, now):
+        state = self._state(key)
+        if state is None:
+            return None
+        try:
+            value = state.state.strip()
+            if ":" not in value:
+                raise ValueError
+            if len(value) <= 8:
+                when = datetime.combine(now.date(), wall_time.fromisoformat(value), now.tzinfo)
+                if when <= now:
+                    when += timedelta(days=1)
+            else:
+                when = datetime.fromisoformat(value)
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=now.tzinfo)
+            seconds = when.timestamp() - now.timestamp()
+            if seconds > 0:
+                return when.timestamp(), seconds / 60
+        except (ValueError, OverflowError, OSError):
+            self.issues.append(f"{key}: expected time or ISO date and time")
+        return None
+
+    def _schedule(self, now):
+        data, cfg = self.inputs, self.config
+        if data.temperature is None:
+            return
+        if data.period in (cfg["night_state"], cfg["pre_wake_state"]):
+            alarm = self._next_time("wake_time_entity", now)
+            if alarm:
+                data.wake_at, data.wake_minutes = alarm
+                data.wake_minutes = ceil(data.wake_minutes)
+                data.warmup_minutes = self.engine.model.warmup_minutes(data, cfg)
+        if data.period in (cfg["evening_state"], cfg["pre_sleep_state"]):
+            bedtime = self._next_time("bedtime_entity", now)
+            if bedtime and bedtime[1] <= 180:
+                data.bedtime_minutes = ceil(bedtime[1])
+            elif not cfg.get("bedtime_entity") and data.period == cfg["pre_sleep_state"]:
+                remaining = cfg["night_ramp_minutes"] - (data.pre_sleep_minutes or 0)
+                data.bedtime_minutes = ceil(remaining) if remaining > 0 else cfg["forecast_minutes"]
+            if data.bedtime_minutes:
+                data.bedtime_forecast, _ = self.engine.model.estimate(data, data.bedtime_minutes, cfg)
+
     def _read(self):
         period = self._state("period_entity")
         data = Inputs(
@@ -487,13 +555,29 @@ class ComfortCoordinator(DataUpdateCoordinator):
         if data.temperature is not None:
             room = self.hass.states.get(self.config["temperature_entity"])
             data.temperature_reported = room.last_reported.timestamp()
-            if self.config["floor_enabled"]:
-                data.temperature_report_age = int((dt_util.utcnow() - room.last_reported).total_seconds())
+            data.temperature_report_age = int((dt_util.utcnow() - room.last_reported).total_seconds())
         if (period and period.state == self.config["pre_sleep_state"]
                 and self.config["night_ramp_minutes"]):
             data.pre_sleep_minutes = (dt_util.utcnow() - period.last_changed).total_seconds() / 60
         data.radiator_heating = self._radiator_heating(data)
+        if data.radiator_fan:
+            speeds = []
+            for entity in self._ids(("radiator_fan_entity",)):
+                fan = self.hass.states.get(entity)
+                if fan.state == "on" and entity.startswith("fan."):
+                    speed = fan.attributes.get("percentage")
+                    if number(speed) and 0 < speed <= 100:
+                        speeds.append(speed)
+            if speeds:
+                data.fan_speed = round(sum(speeds) / len(speeds), 1)
         self._weather_inputs(data)
+        def stamp(key):
+            entity = self.config.get(key)
+            state = self.hass.states.get(entity) if entity else None
+            return state.last_reported.timestamp() if state else None
+
+        self.ventilation.observe(data, dt_util.utcnow().timestamp(), stamp("co2_entity"),
+                                 stamp("shower_humidity_entity"), self.config)
         return data
 
     def _exhaust_airflow(self, key):
@@ -565,6 +649,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
         if not self.active:
             return
         self.issues = []
+        self.interlock = None
         self._check_commands()
         self.radiator_command = {}
         self._check_exhaust_overrides()
@@ -577,12 +662,27 @@ class ComfortCoordinator(DataUpdateCoordinator):
         now = monotonic()
         self.engine.model.observe(
             self.inputs.temperature, self.inputs.outdoor_temperature,
-            self._thermal_regime(), now, self.config["learning_enabled"])
-        if self.inputs.period != self.override_period and self.override is not None:
-            self.override = None
+            self._thermal_regime(), now, self.config["learning_enabled"],
+            reported=self.inputs.temperature_reported, age=self.inputs.temperature_report_age)
+        local_now = self._local_now()
+        self._schedule(local_now)
+        known_period = self.engine.target(self.inputs.period, None) is not None
+        if known_period and self.override is not None:
+            if self.engine.target(self.override_period, None) is None:
+                self.override_period = self.inputs.period
+            elif self.inputs.period != self.override_period:
+                self.override = self.override_period = None
+        effective_override = self.override if known_period else None
+        tuning = (self.config["adaptive_kp"] and self.config["controller"] in ("pi", "pid")
+                  and self.mode == "heat" and effective_override is None and self.inputs.window is False
+                  and self.inputs.heating_available is True and not self.manual_hold
+                  and self.config["control_enabled"] and self.config["learning_enabled"]
+                  and self.config.get("radiator_entity") is not None)
+        self.engine.config["pid_kp"] = (self.daily.heating_kp(local_now.date(), self.config)
+                                        if tuning else self.config["pid_kp"])
         if self.manual_hold or not self.config["control_enabled"]:
             self.engine.pid.reset()
-            self.engine.fan_ramp = None
+            self.engine.fan_ramp = self.engine.fan_taper = None
             self.engine.coast_until = self.engine.coast_target = None
         predicted, self.estimate_status = self.engine.model.estimate(
             self.inputs, self.config["forecast_minutes"], self.config)
@@ -596,7 +696,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
             self.engine.floor_since = now - max(0, time() - self._floor_started_at)
         replay = checkpoint(self.engine, now, predicted) if self.debug.enabled else None
         self.decision = self.engine.evaluate(
-            self.inputs, now, self.mode, self.override, predicted_temperature=predicted)
+            self.inputs, now, self.mode, effective_override, predicted_temperature=predicted)
         self.timings.add("compute", perf_counter() - compute_started)
         if self.config["control_enabled"] and not self.manual_hold:
             protect_room = self.decision.airing_stage in ("limited", "paused")
@@ -631,21 +731,29 @@ class ComfortCoordinator(DataUpdateCoordinator):
         if self.decision.floor and self.config["floor_entity"] not in self.owned:
             self.engine.floor_since = None
         self._check_commands()
+        self.commands.update_health(self._ids((*ACTUATOR_FIELDS, *EXHAUST_FIELDS)), self.hass.states)
         self.issues.extend(self.commands.issues())
         for entity in self._ids((*ACTUATOR_FIELDS, *EXHAUST_FIELDS)):
             self.quality.device(entity, self.hass.states.get(entity))
+        active = (self.config["control_enabled"] and not self.manual_hold and not self.interlock
+                  and self.decision.status not in ("off", "blocked", "ventilating"))
         self.quality.observe(
-            now, self.inputs.temperature, self.decision.target, self.config["deadband"],
-            self.config["control_enabled"] and not self.manual_hold
-            and self.decision.status not in ("off", "blocked", "ventilating"),
+            now, self.inputs.temperature, self.decision.target, self.config["deadband"], active,
             predicted, self.config["forecast_minutes"],
             (self.mode, self.decision.target, self.inputs.window, self.inputs.radiator_heating,
              self.inputs.floor_heating, self.inputs.ac_cooling, self.inputs.radiator_fan,
-             self.inputs.cooking, self.inputs.kitchen_airflow, self.inputs.shower_exhaust, self.inputs.shower_airflow),
+             self.inputs.cooking, self.inputs.kitchen_airflow, self.inputs.shower_exhaust, self.inputs.shower_airflow,
+             self.engine.model.current),
             window=self.inputs.window if self.config.get("window_entity") else None,
             controller=self.config["controller"],
+            reported=self.inputs.temperature_reported, age=self.inputs.temperature_report_age,
             ventilating=(self.config["control_enabled"] and not self.manual_hold
                          and self.decision.status == "ventilating"))
+        self.daily.observe(now, local_now, self.inputs, self.decision.target, self.config["deadband"],
+                           active, self.quality, self.commands,
+                           tuning=bool(tuning and self.decision.radiator and not self.decision.floor
+                                       and not self.decision.preheating and not self.inputs.floor_heating
+                                       and self.inputs.radiator_heating and not self.issues))
         self.notifications.enqueue(now)
         self._save()
         decision = asdict(self.decision)
@@ -654,10 +762,11 @@ class ComfortCoordinator(DataUpdateCoordinator):
             self.debug.record(
                 "cycle", detached_cycle=True, inputs=asdict(self.inputs), decision=decision, replay=replay,
                 quality=self.quality.snapshot(), command_confirmation=self.commands.snapshot(),
-                mode=self.mode, override=self.override, manual_hold=self.manual_hold,
+                mode=self.mode, override=effective_override, manual_hold=self.manual_hold,
                 control_enabled=self.config["control_enabled"],
                 owned=sorted(self.owned), exhaust_holds=sorted(self.exhaust_holds),
                 issues=list(self.issues), radiator_command=dict(self.radiator_command),
+                device_health=dict(self.commands.health), interlock=self.interlock,
                 forecast_status=self.forecast_status, fan_status=self.fan_status,
                 thermal_model=self.current_model,
                 devices={entity: state_snapshot(self.hass.states.get(entity))
@@ -705,6 +814,9 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 return None
             if fans:
                 regime += "_fan"
+                if self.inputs.fan_speed is not None:
+                    speed = self.inputs.fan_speed
+                    regime += "|speed=" + ("low" if speed <= 33 else "medium" if speed <= 66 else "high")
             ids = self._ids(("radiator_fan_entity",))
             if len(ids) > 1:
                 regime += "|fans=" + ",".join(
@@ -781,7 +893,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
         standby = self._temperature_only_radiator(entity, state)
         if standby and state.attributes.get("temperature") is None:
             return
-        stopped = (self._at_temperature(state, self._minimum_setpoint(state))
+        stopped = (self._at_temperature(state, self._standby_setpoint(state))
                    if standby else state.state == "off")
         if not stopped:
             # Late start supersedes any throttle based on the old off state.
@@ -807,7 +919,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
         started = monotonic()
         payload = data or {}
         failed = self.failed_commands.get(entity_id)
-        # A changed request (especially shutdown) must not inherit a retry delay.
+        # A changed request must not inherit the previous payload's retry delay.
         if failed and failed[:2] != (service, payload):
             failed = None
         if failed and started - failed[2] < failed[3]:
@@ -815,21 +927,29 @@ class ComfortCoordinator(DataUpdateCoordinator):
             return False
         if not shutdown and self._outdated():
             return False
+        state = self.hass.states.get(entity_id)
+        if (not shutdown and entity_id != self.config.get("floor_entity")
+                and not (service == "set_temperature" and entity_id in self._pending_starts)
+                and service in ("set_temperature", "set_percentage", "turn_on")
+                and not self._reducing_output(entity_id, service, payload, state)
+                and self.commands.delay_adjustment(entity_id, service, started)):
+            self.issues.append(f"{entity_id}: adjustment delayed after missing confirmation")
+            return False
         pending = self.commands.pending.get((entity_id, service))
         if (service == "set_hvac_mode" and not shutdown and pending
                 and pending["payload"] == payload and started - pending["started"] < self.commands.timeout):
             return True
-        state = self.hass.states.get(entity_id)
         if state is not None and entity_id in self.owned:
             if shutdown:
                 if entity_id in self._pending_starts:
                     self._pending_starts[entity_id] = state.last_reported.timestamp()
             elif ((service in ("set_hvac_mode", "turn_on", "set_percentage") and state.state == "off")
                   or (service == "set_temperature" and self._temperature_only_radiator(entity_id, state)
-                      and self._at_temperature(state, self._minimum_setpoint(state)))):
+                      and self._at_temperature(state, self._standby_setpoint(state)))):
                 self._pending_starts[entity_id] = state.last_reported.timestamp()
         command_id = self.commands.begin(
             entity_id, service, payload, started,
+            report=state.last_reported.timestamp() if state else None, shutdown=shutdown,
             after_report=self._pending_starts.get(entity_id) if shutdown else None,
             ceiling=(TemperatureConverter.convert(self.config["floor_max_temperature"], "°C",
                                                   self.hass.config.units.temperature_unit)
@@ -877,31 +997,74 @@ class ComfortCoordinator(DataUpdateCoordinator):
         finally:
             self.timings.add("service", monotonic() - started)
 
+    def _reducing_output(self, entity, service, payload, state):
+        if not state or state.state == "off":
+            return False
+        if service == "set_temperature":
+            current = state.attributes.get("temperature")
+            if number(current):
+                return (payload["temperature"] > current if entity == self.config.get("ac_entity")
+                        else payload["temperature"] < current)
+        elif service == "set_percentage":
+            current = state.attributes.get("percentage")
+            return number(current) and payload["percentage"] < current
+        elif "brightness_pct" in payload:
+            current = state.attributes.get("brightness")
+            return number(current) and payload["brightness_pct"] < current * 100 / 255
+        return False
+
     def _temperature_only_radiator(self, entity_id, state):
         return (entity_id == self.config.get("radiator_entity") and state is not None
                 and state.attributes.get("hvac_modes") == ["heat"])
 
-    @staticmethod
-    def _minimum_setpoint(state):
-        """Use the device's native minimum, never guess a shutdown temperature."""
+    def _standby_setpoint(self, state):
+        """Use the native minimum unless a higher standby value is explicitly configured."""
         try:
             minimum = float(state.attributes["min_temp"])
-            return minimum if isfinite(minimum) else None
         except (KeyError, TypeError, ValueError):
             return None
+        if not isfinite(minimum):
+            return None
+        configured = self.config["radiator_standby_temperature"]
+        if not number(configured) or not 0 < configured <= 10:
+            return minimum
+        native = TemperatureConverter.convert(configured, "°C", self.hass.config.units.temperature_unit)
+        high = state.attributes.get("max_temp")
+        if number(high):
+            native = min(native, high)
+        step = state.attributes.get("target_temp_step")
+        if not number(step) or step <= 0:
+            step = 1.0
+        target = minimum + max(0, floor((native - minimum) / step + 1e-9)) * step
+        # A standby override must never raise an already lower setpoint.
+        current = state.attributes.get("temperature")
+        if number(current) and current < target and not self._at_temperature(state, target):
+            return minimum
+        return target
 
-    def _stop_confirmed(self, entity, state, minimum=None):
+    def _standby_retry_interval(self, entity, state):
+        """Back off only while the same heat-only valve is silent."""
+        interval = self.commands.timeout
+        if self._standby_report != state.last_reported:
+            return interval
+        failures = self.commands.stats.get(entity, {}).get("consecutive_failures", 0)
+        if failures < self.commands.failure_threshold:
+            return interval
+        exponent = min(5, failures - self.commands.failure_threshold + 1)
+        return min(300, interval * 2 ** exponent)
+
+    def _stop_confirmed(self, entity, state, standby=None):
         if state is None:
             return False
-        if minimum is not None:
-            if state.state != "heat" or not self._at_temperature(state, minimum):
+        if standby is not None:
+            if state.state != "heat" or not self._at_temperature(state, standby):
                 return False
         elif state.state != "off":
             return False
         # A cached pre-start OFF report cannot acknowledge a later stop.
         if entity in self._pending_starts:
             last = self.last_commands.get(entity, (None,))[0]
-            return (last in (("off",), ("heat", minimum))
+            return (last in (("off",), ("heat", standby))
                     and state.last_reported.timestamp() > self._pending_starts[entity])
         return True
 
@@ -914,19 +1077,22 @@ class ComfortCoordinator(DataUpdateCoordinator):
         if state is None or state.state in ("unknown", "unavailable"):
             self.issues.append(f"{entity_id}: waiting for device before shutdown")
             return False
-        minimum = None
+        standby = None
         if self._temperature_only_radiator(entity_id, state):
-            minimum = self._minimum_setpoint(state)
-            if minimum is None or state.state != "heat":
+            standby = self._standby_setpoint(state)
+            if standby is None or state.state != "heat":
                 self.issues.append(f"{entity_id}: standby requires heat state and valid min_temp")
                 return False
-        desired = ("heat", minimum) if minimum is not None else ("off",)
-        if not self._stop_confirmed(entity_id, state, minimum):
+        desired = ("heat", standby) if standby is not None else ("off",)
+        if not self._stop_confirmed(entity_id, state, standby):
             last, sent_at = self.last_commands.get(entity_id, (None, 0))
-            if last != desired or monotonic() - sent_at >= self.commands.timeout:
+            interval = (self._standby_retry_interval(entity_id, state)
+                        if standby is not None else self.commands.timeout)
+            if last != desired or monotonic() - sent_at >= interval:
                 unresolved = entity_id in self._pending_starts
-                if minimum is not None:
-                    sent = await self._call(entity_id, "set_temperature", {"temperature": minimum}, shutdown=True)
+                if standby is not None:
+                    self._standby_report = state.last_reported
+                    sent = await self._call(entity_id, "set_temperature", {"temperature": standby}, shutdown=True)
                 elif entity_id.startswith("climate."):
                     sent = await self._call(entity_id, "set_hvac_mode", {"hvac_mode": "off"}, shutdown=True)
                 else:
@@ -934,12 +1100,21 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 if sent and entity_id in self.owned and (not unresolved or entity_id in self._pending_starts):
                     self.last_commands[entity_id] = (desired, monotonic())
             state = self.hass.states.get(entity_id)
-            if not self._stop_confirmed(entity_id, state, minimum):
-                label = "minimum setpoint" if minimum is not None else "off"
+            if not self._stop_confirmed(entity_id, state, standby):
+                # Exhaust state events normally follow the service response.
+                # Keep ownership and the stop pending, but do not flag normal latency.
+                if (entity_id in self._ids(EXHAUST_FIELDS)
+                        and (entity_id, "turn_off") in self.commands.pending
+                        and not self.commands.stats[entity_id]["consecutive_failures"]):
+                    return False
+                if standby is not None:
+                    self._standby_status(standby, state, confirmed=False)
+                label = "standby setpoint" if standby is not None else "off"
                 self.issues.append(f"{entity_id}: waiting for {label} confirmation")
                 return False
-        if minimum is not None:
-            self._standby_status(minimum)
+        if standby is not None:
+            self._standby_status(standby, state, confirmed=True)
+            self.commands.recovered(entity_id)
         if entity_id == self.config.get("ac_entity"):
             self.ac_stopped = monotonic()
         if (entity_id == self.config.get("radiator_entity") and self.config["learning_enabled"]
@@ -953,9 +1128,16 @@ class ComfortCoordinator(DataUpdateCoordinator):
             await self._persist()
         return True
 
-    def _standby_status(self, minimum):
-        self.radiator_command = {"standby": True, "setpoint": TemperatureConverter.convert(
-            minimum, self.hass.config.units.temperature_unit, "°C")}
+    def _standby_status(self, target, state, *, confirmed):
+        unit = self.hass.config.units.temperature_unit
+        actual = state.attributes.get("temperature") if state else None
+        self.radiator_command = {
+            "standby": confirmed, "confirmed": confirmed,
+            "setpoint": TemperatureConverter.convert(target, unit, "°C"),
+            "reported_setpoint": TemperatureConverter.convert(actual, unit, "°C") if number(actual) else None,
+        }
+        if not confirmed and state:
+            self.radiator_command["last_reported"] = state.last_reported.isoformat()
 
     async def _release_all(self):
         self._check_exhaust_overrides()
@@ -980,7 +1162,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
         if state is None:
             return False
         temperature_only = self._temperature_only_radiator(entity_id, state)
-        if temperature_only and (self._minimum_setpoint(state) is None or state.state != "heat"):
+        if temperature_only and (self._standby_setpoint(state) is None or state.state != "heat"):
             self.issues.append(f"{key}: requires heat state and valid min_temp")
             return False
         modes = state.attributes.get("hvac_modes", [])
@@ -1035,8 +1217,14 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 return False
         else:
             # Do not round a positive heat demand back down to the local reading.
-            native = (ceil(native / step - 1e-9) if local is not None
+            boost = key == "radiator_entity" and self.decision and self.decision.radiator_boost > 0
+            native = (ceil(native / step - 1e-9) if local is not None or boost
                       else round(native / step)) * step
+            if boost:
+                # Whole-degree valves must see a real increase, within the configured offset.
+                cap = self.decision.target + self.config["pid_max_offset"] + compensation
+                cap = TemperatureConverter.convert(cap, "°C", unit)
+                native = min(native, floor(cap / step + 1e-9) * step)
             if low is not None:
                 native = max(native, low)
             if high is not None:
@@ -1049,6 +1237,13 @@ class ComfortCoordinator(DataUpdateCoordinator):
             if local is not None and self.radiator_command["setpoint"] <= local:
                 self.issues.append("radiator_entity: setpoint limit prevents heat demand")
         desired = (mode, native)
+        if temperature_only and self._standby_report is not None:
+            # A new heat request supersedes standby even if HA already shows
+            # its target or the heat call fails. The next stop must be immediate.
+            self._standby_report = None
+            self.last_commands.pop(entity_id, None)
+            self._stop_times.pop(entity_id, None)
+            self.commands.cancel(entity_id)
         at_target = self._at_temperature(state, native)
         if key == "floor_entity" and at_target:
             # Even a tiny overshoot above the configured ceiling is not acceptable.
@@ -1114,7 +1309,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
 
     async def _fan(self, percent):
         if not percent:
-            self.engine.fan_ramp = None
+            self.engine.fan_ramp = self.engine.fan_taper = None
         devices = tuple(dict.fromkeys(self._ids(("radiator_fan_entity",))))
         if len(devices) < 2:
             if devices:
@@ -1145,7 +1340,10 @@ class ComfortCoordinator(DataUpdateCoordinator):
             previous = failed[1].get("percentage")
         elif last and last[0] == "percentage":
             previous = last[1]
-        return supported_percentage(requested, self._fan_limit(), state.attributes.get("percentage_step"), previous)
+        rising_demand = (self.decision is not None and self.decision.warming_rate is not None
+                         and self.decision.warming_rate < 0.6)
+        return supported_percentage(requested, self._fan_limit(), state.attributes.get("percentage_step"),
+                                    previous, round_up=rising_demand)
 
     def _fan_at_target(self, entity, state, target):
         if not target:
@@ -1195,6 +1393,17 @@ class ComfortCoordinator(DataUpdateCoordinator):
         if success:
             self.last_commands[entity_id] = (desired, monotonic())
 
+    async def _stop_conflict(self, reason, wanted):
+        """Stop our side even if the opposing appliance became active mid-cycle."""
+        self.issues.append(f"interlock: {reason}")
+        self.interlock = reason
+        for key, enabled in wanted.items():
+            entity = self.config.get(key)
+            if enabled and entity in self.owned:
+                await self._off(entity)
+        await self._fan(0)
+        return False
+
     async def _apply(self):
         """Apply outputs; report whether the primary temperature loop is available."""
         d = self.decision
@@ -1207,9 +1416,9 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 entity_id = self.config[key]
                 state = self.hass.states.get(entity_id)
                 if self._temperature_only_radiator(entity_id, state) and entity_id not in self.owned:
-                    minimum = self._minimum_setpoint(state)
-                    if state.state == "heat" and minimum is not None and self._at_temperature(state, minimum):
-                        self._standby_status(minimum)
+                    standby = self._standby_setpoint(state)
+                    if state.state == "heat" and standby is not None and self._at_temperature(state, standby):
+                        self._standby_status(standby, state, confirmed=True)
                         continue
                     await self._claim(entity_id)
                 stopped = await self._off(self.config[key])
@@ -1220,9 +1429,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 if not stopped and not outage_reserve:
                     released = False
         if not released:
-            self.issues.append("interlock: failed to stop an appliance")
-            await self._fan(0)
-            return False
+            return await self._stop_conflict("failed to stop an appliance", wanted)
         # External opposite-mode appliances also block conflicting operation.
         opposite = ("radiator_entity", "floor_entity") if d.cooling else ("ac_entity",)
         for key in opposite:
@@ -1230,16 +1437,13 @@ class ComfortCoordinator(DataUpdateCoordinator):
                 state = self.hass.states.get(self.config[key])
                 standby = (self._temperature_only_radiator(self.config[key], state)
                            and state.state == "heat"
-                           and self._minimum_setpoint(state) is not None
-                           and self._at_temperature(state, self._minimum_setpoint(state))
+                           and self._at_temperature(state, self._standby_setpoint(state))
                            and self.inputs.radiator_heating is False)
                 surface_hot_or_unknown = (key == "radiator_entity"
                                           and self.radiator_heat_source == "surface"
                                           and self.inputs.radiator_heating is not False)
                 if state is None or surface_hot_or_unknown or (state.state != "off" and not standby):
-                    self.issues.append(f"interlock: {key} not confirmed off")
-                    await self._fan(0)
-                    return False
+                    return await self._stop_conflict(f"{key} not confirmed off", wanted)
         radiator_ok = await self._climate("radiator_entity", d.radiator, "heat", d.actuator_target or d.target)
         floor_ok = await self._climate("floor_entity", d.floor, "heat", self.config["floor_max_temperature"])
         ac_ok = await self._climate("ac_entity", d.cooling, "cool", d.actuator_target or d.target)
@@ -1263,7 +1467,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
             # between sending the command and receiving the reply must be safe.
             provisional = state is not None and (state.state == "off" or (
                 self._temperature_only_radiator(entity, state)
-                and self._at_temperature(state, self._minimum_setpoint(state))))
+                and self._at_temperature(state, self._standby_setpoint(state))))
             if provisional:
                 self._pending_starts[entity] = state.last_reported.timestamp()
             if entity == self.config.get("floor_entity"):
@@ -1281,7 +1485,7 @@ class ComfortCoordinator(DataUpdateCoordinator):
 
     async def _write_snapshot(self):
         key = self._storage_key()
-        revision = self.quality.controller_revision
+        revision = (self.quality.controller_revision, self.daily.revision)
         await self.store.async_save(self._snapshot())
         self._mark_saved(key, revision)
 

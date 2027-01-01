@@ -4,7 +4,7 @@ from functools import lru_cache
 from math import isfinite
 
 
-def supported_percentage(requested, maximum, step, previous=None):
+def supported_percentage(requested, maximum, step, previous=None, *, round_up=False):
     """Choose an available HA fan speed under the cap, with a 5-point deadband."""
     if requested <= 0 or maximum <= 0:
         return 0
@@ -13,6 +13,8 @@ def supported_percentage(requested, maximum, step, previous=None):
     levels = [i * 100 // count for i in range(1, count + 1) if i * 100 // count <= maximum]
     if not levels:
         return 0
+    if round_up:
+        return next((level for level in levels if level >= requested), levels[-1])
     chosen = min(levels, key=lambda value: abs(value - requested))
     if previous in levels:
         # A one-point change around the midpoint must not alternate two coarse speeds.

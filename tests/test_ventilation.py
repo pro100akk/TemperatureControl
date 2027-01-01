@@ -1,5 +1,6 @@
 """Forecast under ventilation, calibrated speeds, weather and shared ownership."""
 import unittest
+from dataclasses import asdict
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -10,10 +11,46 @@ from test_coordinator import state, immediate_coroutine_test, dt_module
 from custom_components.apartment_comfort.adaptive import ThermalModel
 from custom_components.apartment_comfort.engine import Engine, Inputs
 from custom_components.apartment_comfort.const import DEFAULTS
+from custom_components.apartment_comfort.replay import checkpoint, replay_cycle
 from custom_components.apartment_comfort.ventilation import speed_curve, interpolate
 
 
 class ForecastTests(unittest.TestCase):
+    def test_kitchen_cooling_survives_its_own_forecast_change(self):
+        engine = Engine({"kitchen_control_enabled": True, "cooling_margin": 0.5,
+                         "kitchen_airflow_percent": 60})
+        data = Inputs(temperature=25.9, period="day", window=True, outdoor_temperature=-8.3)
+        first = engine.evaluate(data, 0, override=25.5, predicted_temperature=26.08)
+        self.assertEqual(first.kitchen_airflow_percent, 20)
+        data.kitchen_exhaust, data.kitchen_airflow = True, 19
+        saved = checkpoint(engine, 0.08, 19.9)
+        second = engine.evaluate(data, 0.08, override=25.5, predicted_temperature=19.9)
+        self.assertEqual(second.kitchen_airflow_percent, 20)
+        self.assertEqual(second.predicted_temperature, 19.9)
+        self.assertIn("free_cooling", second.ventilation_reasons)
+        self.assertFalse(replay_cycle(dict(replay=saved, inputs=asdict(data), mode="heat",
+                                           override=25.5, decision=asdict(second)))["differences"])
+        data.temperature = 25.7
+        self.assertEqual(engine.evaluate(data, 30, override=25.5, predicted_temperature=26).kitchen_airflow_percent, 0)
+        data.temperature = 25.9
+        self.assertEqual(engine.evaluate(data, 60, override=25.5, predicted_temperature=20).kitchen_airflow_percent, 0)
+
+    def test_forecast_cooling_clears_on_guards_and_does_not_latch_air_quality(self):
+        args = dict(temperature=22.3, period="day", window=True, outdoor_temperature=5)
+        for changes, mode in (({"window": False}, "heat"), ({"window": None}, "heat"),
+                              ({"outdoor_temperature": None}, "heat"), ({"outdoor_temperature": 26}, "heat"),
+                              ({"temperature": None}, "heat"), ({"period": "night"}, "heat"),
+                              ({"period": "unknown"}, "heat"), ({}, "off")):
+            with self.subTest(changes=changes, mode=mode):
+                engine = Engine({"kitchen_control_enabled": True, "night_temperature": 22})
+                self.assertEqual(engine.evaluate(Inputs(**args), 0, predicted_temperature=23).kitchen_airflow_percent, 20)
+                blocked = engine.evaluate(Inputs(**(args | changes)), 1, mode, predicted_temperature=23)
+                self.assertEqual(blocked.kitchen_airflow_percent, 0)
+                self.assertEqual(engine.evaluate(Inputs(**args), 2, predicted_temperature=20).kitchen_airflow_percent, 0)
+        engine = Engine({"kitchen_control_enabled": True})
+        self.assertEqual(engine.evaluate(Inputs(**args, co2=1400), 0).kitchen_airflow_percent, 20)
+        self.assertEqual(engine.evaluate(Inputs(**args, co2=600), 1).kitchen_airflow_percent, 0)
+
     def test_gentle_stage_and_immediate_forecast_escalation(self):
         engine = Engine({"shower_control_enabled": True, "kitchen_control_enabled": True})
         data = Inputs(temperature=22.3, period="day", window=True, outdoor_temperature=5)
@@ -214,6 +251,44 @@ class ForecastTests(unittest.TestCase):
 class VentilationAdapterTests(unittest.TestCase):
     setUp = adapter.AdapterTests.setUp
     apply_service = adapter.AdapterTests.apply_service
+
+    async def test_kitchen_dimmer_feedback_does_not_reverse_command(self):
+        self.c.config.update(control_enabled=True, kitchen_control_enabled=True, cooling_margin=0.5,
+                             day_temperature=25.5, kitchen_exhaust_entity="light.hood",
+                             kitchen_speed_curve="0:0,35:1,50:55,75:90,100:100",
+                             window_entity="binary_sensor.window", outdoor_temperature_entity="sensor.outside")
+        self.c.engine.config.update(self.c.config)
+        self.states.update({"light.hood": state("off", supported_color_modes=["brightness"]),
+                            "binary_sensor.window": state("on"), "sensor.outside": state("-8.3", unit_of_measurement="°C")})
+        self.states["sensor.room"].state = "25.9"
+
+        def estimate(data, *_):
+            return (19.9, "estimated") if data.kitchen_airflow else (26.08, "ready")
+
+        async def dimmer(domain, service, payload, **kwargs):
+            await self.apply_service(domain, service, payload, **kwargs)
+            self.states["light.hood"].attributes["brightness"] = round(payload.get("brightness_pct", 0) * 2.55)
+
+        self.hass.services.async_call.side_effect = dimmer
+        with patch.object(self.c.engine.model, "estimate", side_effect=estimate):
+            await self.c.async_tick()
+            for _ in range(20):
+                await self.c.async_tick()
+            self.assertEqual(self.c.inputs.kitchen_airflow, 19)
+            self.hass.services.async_call.assert_awaited_once()
+            self.assertEqual(self.hass.services.async_call.await_args.args[2]["brightness_pct"], 40)
+            self.states["binary_sensor.window"].state = "off"
+            self.hass.services.async_call.side_effect = None
+            await self.c.async_tick()
+            self.assertEqual(self.hass.services.async_call.await_args.args[1], "turn_off")
+            self.assertIn("light.hood", self.c.owned)
+            self.assertFalse(self.c.issues)
+            self.assertIn(("light.hood", "turn_off"), self.c.commands.pending)
+            sent_at = self.c.last_commands["light.hood"][1]
+            with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=sent_at + 61):
+                await self.c.async_tick()
+            self.assertIn("light.hood: waiting for off confirmation", self.c.issues)
+            self.assertEqual(self.c.commands.stats["light.hood"]["timeouts"], 1)
 
     async def test_tick_uses_forecast_and_starts_shower_before_kitchen(self):
         self.c.config.update(control_enabled=True, shower_control_enabled=True, kitchen_control_enabled=True,

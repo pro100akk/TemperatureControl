@@ -1,7 +1,7 @@
 """Deterministic policy, independent of HA. All timestamps are monotonic seconds."""
 
 from dataclasses import dataclass, field
-from math import exp, isfinite
+from math import ceil, exp, isfinite
 
 from .const import DEFAULTS, PERIODS
 from .adaptive import PID, ThermalModel
@@ -44,6 +44,15 @@ class Inputs:
     pre_sleep_minutes: float | None = None
     forecast_ready: bool = False
     residual_rise: float | None = None
+    fan_speed: float | None = None
+    wake_at: float | None = None
+    wake_minutes: float | None = None
+    warmup_minutes: int | None = None
+    bedtime_minutes: int | None = None
+    bedtime_forecast: float | None = None
+    shower_rising: bool = False
+    room_rate: float | None = None
+    co2_rate: float | None = None
 
 
 @dataclass
@@ -66,6 +75,12 @@ class Decision:
     shower_requested: bool = False
     airing_stage: str = "normal"
     shower_airflow_percent: float = 0
+    radiator_boost: float = 0
+    warming_rate: float | None = None
+    preheating: bool = False
+    temperature_minutes: int | None = None
+    co2_minutes: int | None = None
+    airing_minutes: int | None = None
 
 
 class Engine:
@@ -82,18 +97,48 @@ class Engine:
         self.coast_target = None
         self.floor_locked = False
         self.fan_ramp = None
+        self.fan_taper = None
+        self.preheat_alarm = None
         self.airing_stage = "normal"
-        self.air_flags = {"co2": False, "humidity": False, "shower": False}
+        self.air_flags = {"co2": False, "humidity": False, "shower": False, "kitchen_cooling": False}
 
-    def _ramp_fan(self, base, maximum, target, now):
-        """Raise the minimum request by five points per ten minutes of sustained deficit."""
+    def _ramp_fan(self, data, d, maximum, now, compensate):
+        """Adjust both outputs from confirmed ten-minute warming intervals."""
+        base, target = d.fan_percent, d.target
         ramp = self.fan_ramp
         if (ramp is None or ramp["target"] != target or ramp["maximum"] != maximum
-                or not 0 <= now - ramp["last"] <= 300):
+                or not 0 <= now - ramp["last"] <= 300 or ramp.get("window", data.window) != data.window
+                or ("stamp" not in ramp and data.temperature_reported is not None)):
             ramp = self.fan_ramp = dict(target=target, maximum=maximum, start=now, base=base, last=now)
+            ramp.update(window=data.window, minimum=base, boost=0.0, stamp=None, rate=None)
         ramp["last"] = now
-        minimum = ramp["base"] + 5 * int((now - ramp["start"]) // 600)
-        return int(min(maximum, max(base, minimum)))
+        stamp = data.temperature_reported
+        if stamp is None:
+            # Old replay files do not carry room report times.
+            return int(min(maximum, max(base, ramp["base"] + 5 * int((now - ramp["start"]) // 600))))
+        if data.radiator_fan is not True or not 0 <= (data.temperature_report_age or 0) <= 300:
+            self.fan_ramp = None
+            return base
+        if ramp["stamp"] is None or not 0 <= stamp - ramp["stamp"] <= 300:
+            ramp.update(stamp=stamp, since=stamp, temperature=data.temperature, count=1,
+                        minimum=base, rate=None, boost=0.0)
+        if stamp > ramp["stamp"]:
+            ramp.update(stamp=stamp, count=ramp["count"] + 1)
+            elapsed = stamp - ramp["since"]
+            if elapsed >= 600 and ramp["count"] >= 3:
+                rate = round((data.temperature - ramp["temperature"]) * 3600 / elapsed, 3)
+                measured = (data.fan_speed or 0) - (self.config["airing_fan_boost"] if compensate else 0)
+                previous = max(ramp["minimum"], base, measured)
+                step = 10 if rate <= 0 else 5 if rate < 0.6 else 0
+                boost = ramp["boost"] + (0.5 if rate <= 0 else 0)
+                ramp.update(since=stamp, temperature=data.temperature, count=1, rate=rate,
+                            minimum=min(maximum, previous + step),
+                            boost=min(self.config["pid_max_offset"], boost))
+        d.warming_rate = ramp["rate"]
+        before = d.actuator_target
+        d.actuator_target = min(target + self.config["pid_max_offset"], before + ramp["boost"])
+        d.radiator_boost = round(d.actuator_target - before, 3)
+        return int(min(maximum, max(base, ramp["minimum"])))
 
     def target(self, period: str | None, override: float | None) -> float | None:
         if override is not None:
@@ -148,7 +193,7 @@ class Engine:
                     decision.exhaust_recommendations.append("humidity_outdoors_not_drier")
             else:
                 decision.exhaust_recommendations.append("humidity_check_outdoor_air")
-        if self.air_flags["shower"]:
+        if self.air_flags["shower"] or data.shower_rising:
             decision.exhaust_recommendations.append("shower_exhaust")
         if data.cooking:
             reasons.append("cooking")
@@ -174,6 +219,32 @@ class Engine:
             decision.recommendation = "open_window_briefly" if cold_room else "open_window"
         elif decision.exhaust_recommendations:
             decision.recommendation = "check_ventilation"
+
+    def _airing_times(self, data, d):
+        if data.window is not True or data.temperature is None:
+            return
+        c = self.config
+        if d.target is not None and data.room_rate is not None and data.room_rate <= -0.01:
+            d.temperature_minutes = max(0, ceil((data.temperature - d.target) / -data.room_rate))
+        if data.co2 is not None and data.co2_rate is not None and data.co2_rate <= -1:
+            d.co2_minutes = max(0, ceil((data.co2 - c["co2_clear"]) / -data.co2_rate))
+        required = []
+        if "co2" in d.ventilation_reasons:
+            required.append(d.co2_minutes)
+        if "free_cooling" in d.ventilation_reasons or (d.target and data.temperature > d.target):
+            required.append(d.temperature_minutes)
+        if (required and None not in required and not data.cooking
+                and "humidity" not in d.ventilation_reasons):
+            d.airing_minutes = max(required)
+        if (d.airing_stage != "paused" and c["airing_lead_minutes"]
+                and d.temperature_minutes is not None and d.temperature_minutes <= c["airing_lead_minutes"]
+                and d.recommendation != "close_window"):
+            unresolved = (any(r != "free_cooling" for r in d.ventilation_reasons)
+                          or data.co2 is None or data.cooking is None
+                          or (c.get("room_humidity_entity") and data.room_humidity is None)
+                          or d.recommendation == "check_air_quality_before_closing"
+                          or data.shower_rising or self.air_flags["shower"])
+            d.recommendation = "close_soon_air_quality_unresolved" if unresolved else "close_window_soon"
 
     def _room_falling(self, data, now, mode, target):
         """Compare actual room readings, independent of schedule and PID changes."""
@@ -240,9 +311,33 @@ class Engine:
                 and data.pre_sleep_minutes is not None and c["night_temperature"] < target):
             fraction = max(0, min(1, data.pre_sleep_minutes / c["night_ramp_minutes"]))
             target = round(target + (c["night_temperature"] - target) * fraction, 1)
-        d = Decision(target, "idle", "within_band", predicted_temperature=predicted_temperature)
+        can_preheat = (mode == "heat" and override is None and target is not None
+                       and c["learning_enabled"] and c.get("wake_time_entity") and c.get("radiator_entity")
+                       and data.period in (c["night_state"], c["pre_wake_state"])
+                       and data.window is False and data.heating_available is True
+                       and data.temperature is not None and 0 <= (data.temperature_report_age or 0) <= 300
+                       and self.floor_since is None
+                       and data.wake_at is not None and data.wake_minutes is not None
+                       and 0 < data.wake_minutes <= 180 and c["morning_temperature"] > target)
+        if not can_preheat or self.preheat_alarm != data.wake_at:
+            self.preheat_alarm = None
+        if can_preheat and data.warmup_minutes is not None and data.wake_minutes <= data.warmup_minutes:
+            self.preheat_alarm = data.wake_at
+        if self.preheat_alarm is not None:
+            target = c["morning_temperature"]
+        d = Decision(target, "idle", "within_band", predicted_temperature=predicted_temperature,
+                     preheating=self.preheat_alarm is not None)
         stage = self._airing_stage(data, target)
         self._air(data, d, cold_room=stage == "paused" and data.temperature is not None)
+        if (override is None and data.bedtime_forecast is not None and data.window is False
+                and (data.temperature_report_age or 0) <= 300
+                and data.bedtime_forecast > c["night_temperature"] + c["deadband"]
+                and data.outdoor_temperature is not None and data.temperature is not None
+                and data.temperature > c["night_temperature"] + c["deadband"]
+                and data.outdoor_temperature < data.temperature - c["cooling_margin"]
+                and stage != "paused" and target is not None and data.temperature >= target):
+            d.ventilation_reasons.append("bedtime_overheat")
+            d.recommendation = "open_before_sleep"
         self.airing_stage = d.airing_stage = stage if data.window is True else "normal"
         night = data.period in (c["night_state"], c["pre_sleep_state"], c["pre_wake_state"])
         # Gentle cooling begins at the upper comfort edge; escalation has no timer.
@@ -252,20 +347,32 @@ class Engine:
                     and data.outdoor_temperature < target
                     and data.outdoor_temperature < data.temperature - c["cooling_margin"])
         upper_edge = target + c["deadband"] - 1e-9 if target is not None else None
-        gentle_cooling = (cold_air and data.window is True
-                          and data.temperature > c["window_min_temperature"]
-                          and self.target(data.period, None) is not None
-                          and data.temperature >= upper_edge)
+        # After crossing the lower edge, require a further 0.2 °C to re-arm.
+        eligible = (mode != "off" and cold_air and data.window is True
+                    and self.target(data.period, None) is not None
+                    and data.temperature > c["window_min_temperature"])
+        if not eligible or self.air_flags.get("cool_target") != target:
+            self.air_flags["cool_rearm"] = False
+        elif self.air_flags.get("cool_active") and data.temperature < upper_edge:
+            self.air_flags["cool_rearm"] = True
+        elif data.temperature >= upper_edge + 0.2:
+            self.air_flags["cool_rearm"] = False
+        self.air_flags["cool_target"] = target
+        gentle_cooling = eligible and data.temperature >= upper_edge and not self.air_flags["cool_rearm"]
         rising = (gentle_cooling and predicted_temperature is not None
                   and isfinite(predicted_temperature)
                   and predicted_temperature > data.temperature)
-        if mode != "off" and gentle_cooling and c["shower_control_enabled"]:
+        if gentle_cooling and c["shower_control_enabled"]:
             d.recommendation = "keep_window_open"
-        if mode != "off" and rising and "free_cooling" not in d.ventilation_reasons:
+        # Starting the hood can reverse the forecast trend immediately.
+        # Keep cooling until the measured temperature drops or a guard applies.
+        continuing = gentle_cooling and self.air_flags.get("kitchen_cooling", False)
+        if mode != "off" and (rising or continuing) and "free_cooling" not in d.ventilation_reasons:
             d.ventilation_reasons.append("free_cooling")
             d.recommendation = "keep_window_open"
         if mode != "off":
-            d.shower_requested = c["shower_control_enabled"] and data.shower_humidity is not None and self.air_flags["shower"]
+            d.shower_requested = (c["shower_control_enabled"] and data.shower_humidity is not None
+                                  and (self.air_flags["shower"] or data.shower_rising))
             d.shower_requested |= c["shower_control_enabled"] and gentle_cooling
             if (c["kitchen_control_enabled"] and data.window is True
                     and data.temperature is not None and data.temperature > c["window_min_temperature"]
@@ -283,11 +390,16 @@ class Engine:
             d.shower_requested = False
             if data.temperature is None or not isfinite(data.temperature):
                 d.recommendation = "check_room_temperature"
-            elif (d.ventilation_reasons or self.air_flags["shower"]
+            elif (d.ventilation_reasons or self.air_flags["shower"] or data.shower_rising
                   or d.recommendation == "check_air_quality_before_closing"):
                 d.recommendation = "close_window_cold_air_quality_unresolved"
             else:
                 d.recommendation = "close_window_cold"
+        self.air_flags["kitchen_cooling"] = (
+            d.kitchen_airflow_percent > 0 and "free_cooling" in d.ventilation_reasons)
+        self.air_flags["cool_active"] = (self.air_flags["kitchen_cooling"]
+                                         or (gentle_cooling and d.shower_requested))
+        self._airing_times(data, d)
         if d.shower_requested:
             d.shower_airflow_percent = c["airing_airflow_limit"] if d.airing_stage == "limited" else 100
         falling = self._room_falling(data, now, mode, target)
@@ -303,7 +415,7 @@ class Engine:
             if mode == "heat" and self.room_samples:
                 self.coast_until = self.coast_target = None
                 self.heating = self.cooling = False
-                self.fan_ramp = None
+                self.fan_ramp = self.fan_taper = None
                 self.pid.reset()
                 if data.temperature >= target:
                     self.floor_locked = False
@@ -388,14 +500,24 @@ class Engine:
                         if c["controller"] in ("pi", "pid"):
                             d.fan_percent = int(min(maximum, max(20, d.demand_percent)))
                         if error > 0 and error + 1e-9 >= band and d.fan_percent:
-                            d.fan_percent = self._ramp_fan(d.fan_percent, maximum, target, now)
+                            self.fan_taper = None
+                            d.fan_percent = self._ramp_fan(data, d, maximum, now, compensate)
                         else:
                             self.fan_ramp = None
+                            if maximum and 0 < error < band and data.radiator_fan and data.fan_speed:
+                                if self.fan_taper is None or self.fan_taper["target"] != target:
+                                    extra = c["airing_fan_boost"] if compensate else 0
+                                    self.fan_taper = dict(target=target, speed=min(maximum, data.fan_speed - extra))
+                                speed = self.fan_taper["speed"]
+                                d.fan_percent = min(maximum, max(20, round(speed * error / band)))
                         if compensate:
                             d.fan_percent = int(min(maximum, d.fan_percent + c["airing_fan_boost"]))
                         d.fan_reason = "requested" if d.fan_percent else "speed_limit_zero"
                 outage = data.heating_available is False or not c.get("radiator_entity")
-                self._reserve(d, error, now, outage, falling)
+                if not d.preheating:
+                    self._reserve(d, error, now, outage, falling)
+                else:
+                    self.deficit_since = None
             elif mode == "cool" and self.cooling and c.get("ac_entity"):
                 d.cooling = True
                 d.status, d.reason = "cooling", "above_target"
@@ -412,11 +534,11 @@ class Engine:
             if not d.floor:
                 self.floor_since = None
             if not d.fan_percent:
-                self.fan_ramp = None
+                self.fan_ramp = self.fan_taper = None
             return d
         self.heating = self.cooling = False
         self.coast_until = self.coast_target = None
-        self.fan_ramp = None
+        self.fan_ramp = self.fan_taper = None
         self.pid.reset()
         self.deficit_since = self.floor_since = None
         return d

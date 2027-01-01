@@ -221,6 +221,28 @@ class OptionsTests(unittest.TestCase):
             "kitchen_exhaust_entity": "fan.old"})
         self.assertEqual(result["errors"], {"base": "duplicate_devices"})
 
+    async def test_heat_only_standby_defaults_to_device_minimum(self):
+        key = "radiator_standby_temperature"
+        policy = self.module.schema_for("policy", DEFAULTS)
+        self.assertEqual(self.form_defaults[key], 0)
+        self.assertEqual((policy[key]["min"], policy[key]["max"], policy[key]["step"]), (0, 10, 0.5))
+        result = await self.flow.async_step_policy(DEFAULTS | {key: 7})
+        self.assertEqual(result["data"][key], 7)
+
+    async def test_adaptive_settings_are_exposed_and_persisted(self):
+        sensors = self.module.schema_for("user", DEFAULTS)
+        for key in ("wake_time_entity", "bedtime_entity"):
+            self.assertEqual(set(sensors[key]["domain"]), {"input_datetime", "sensor"})
+        policy = self.module.schema_for("policy", DEFAULTS)
+        self.assertFalse(self.form_defaults["adaptive_kp"])
+        self.assertEqual(policy["airing_lead_minutes"]["min"], 0)
+        self.assertEqual(policy["shower_rise"]["min"], 0)
+        result = await self.flow.async_step_policy(
+            DEFAULTS | {"adaptive_kp": True, "airing_lead_minutes": 4, "shower_rise": 0})
+        self.assertTrue(result["data"]["adaptive_kp"])
+        self.assertEqual(result["data"]["airing_lead_minutes"], 4)
+        self.assertEqual(result["data"]["shower_rise"], 0)
+
     async def test_window_heating_option_is_available_and_persisted(self):
         schema = self.module.schema_for("policy", DEFAULTS)
         self.assertIn("heat_with_window_open", schema)

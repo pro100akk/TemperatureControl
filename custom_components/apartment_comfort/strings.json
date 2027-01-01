@@ -10,6 +10,8 @@
           "weather_entity": "Weather (optional)",
           "temperature_entity": "Main room temperature",
           "period_entity": "Existing day period",
+          "wake_time_entity": "Next alarm for adaptive preheating (optional)",
+          "bedtime_entity": "Bedtime for airing guidance (optional)",
           "window_entity": "Window (on = open)",
           "heating_available_entity": "District heating available (on = available)",
           "presence_entity": "Presence (observation only)",
@@ -73,6 +75,7 @@
           "exhaust_exchange_per_hour": "Full exhaust thermal exchange with open window (1/h)",
           "controller": "Controller (hysteresis / PI / PID)",
           "learning_enabled": "Learn thermal rates",
+          "adaptive_kp": "Allow 5% heating Kp correction after two days of underheating",
           "forecast_minutes": "Forecast horizon (minutes)",
           "pid_kp": "Kp (1/°C)",
           "pid_ki": "Ki (1/(°C·minute))",
@@ -82,6 +85,7 @@
           "floor_enabled": "Allow backup floor heating",
           "heat_with_window_open": "Allow heating while the window is open",
           "radiator_compensation": "Compensate radiator sensor temperature (up to 10 °C)",
+          "radiator_standby_temperature": "Heat-only radiator standby setpoint (°C, 0 uses device minimum)",
           "fan_temperature_source": "Radiator fan temperature source",
           "deadband": "Heating/cooling start deviation (°C)",
           "floor_deficit": "Minimum floor-heating deficit (°C)",
@@ -98,6 +102,8 @@
           "humidity_clear": "Room humidity clear (%)",
           "shower_high": "Shower humidity high (%)",
           "shower_clear": "Shower humidity clear (%)",
+          "shower_rise": "Shower humidity rise within 3 minutes (percentage points, 0 disables)",
+          "airing_lead_minutes": "Advance window closing reminder (minutes, 0 disables)",
           "cooling_margin": "Outdoor cooling recommendation margin (°C)",
           "window_min_temperature": "Minimum room temperature while airing (°C)",
           "airing_max_drop": "Pause exhaust this far below room target (°C)",
@@ -162,6 +168,8 @@
           "weather_entity": "Weather (optional)",
           "temperature_entity": "Main room temperature",
           "period_entity": "Existing day period",
+          "wake_time_entity": "Next alarm for adaptive preheating (optional)",
+          "bedtime_entity": "Bedtime for airing guidance (optional)",
           "window_entity": "Window (on = open)",
           "heating_available_entity": "District heating available (on = available)",
           "presence_entity": "Presence (observation only)",
@@ -225,6 +233,7 @@
           "exhaust_exchange_per_hour": "Full exhaust thermal exchange with open window (1/h)",
           "controller": "Controller (hysteresis / PI / PID)",
           "learning_enabled": "Learn thermal rates",
+          "adaptive_kp": "Allow 5% heating Kp correction after two days of underheating",
           "forecast_minutes": "Forecast horizon (minutes)",
           "pid_kp": "Kp (1/°C)",
           "pid_ki": "Ki (1/(°C·minute))",
@@ -234,6 +243,7 @@
           "floor_enabled": "Allow backup floor heating",
           "heat_with_window_open": "Allow heating while the window is open",
           "radiator_compensation": "Compensate radiator sensor temperature (up to 10 °C)",
+          "radiator_standby_temperature": "Heat-only radiator standby setpoint (°C, 0 uses device minimum)",
           "fan_temperature_source": "Radiator fan temperature source",
           "deadband": "Heating/cooling start deviation (°C)",
           "floor_deficit": "Minimum floor-heating deficit (°C)",
@@ -250,6 +260,8 @@
           "humidity_clear": "Room humidity clear (%)",
           "shower_high": "Shower humidity high (%)",
           "shower_clear": "Shower humidity clear (%)",
+          "shower_rise": "Shower humidity rise within 3 minutes (percentage points, 0 disables)",
+          "airing_lead_minutes": "Advance window closing reminder (minutes, 0 disables)",
           "cooling_margin": "Outdoor cooling recommendation margin (°C)",
           "window_min_temperature": "Minimum room temperature while airing (°C)",
           "airing_max_drop": "Pause exhaust this far below room target (°C)",
@@ -350,6 +362,18 @@
       }
     },
     "sensor": {
+      "daily_comfort": {
+        "name": "Time in comfort range today"
+      },
+      "device_health": {
+        "name": "Device communication",
+        "state": {
+          "normal": "Normal",
+          "unstable": "Unstable",
+          "lost": "Unavailable or unconfirmed",
+          "recovering": "Recovering"
+        }
+      },
       "status": {
         "name": "Controller status",
         "state": {
@@ -367,6 +391,9 @@
       "recommendation": {
         "name": "Ventilation recommendation",
         "state": {
+          "close_window_soon": "Close the window soon",
+          "close_soon_air_quality_unresolved": "Room cooling quickly, check air quality before closing",
+          "open_before_sleep": "Consider airing before bedtime",
           "none": "No recommendation",
           "check_window_sensor": "Check window sensor",
           "check_room_temperature": "Check the room temperature sensor",

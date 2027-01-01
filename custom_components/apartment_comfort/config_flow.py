@@ -18,6 +18,7 @@ POLICY_RANGES = {
     "service_timeout_seconds": (5, 120, 1), "night_ramp_minutes": (0, 180, 5),
     "command_confirmation_seconds": (10, 300, 5), "command_failure_threshold": (1, 10, 1),
     "radiator_hot_delta": (0.5, 20, 0.1), "radiator_cold_delta": (0, 10, 0.1),
+    "radiator_standby_temperature": (0, 10, 0.5),
     "kitchen_airflow_percent": (1, 100, 1),
     "kitchen_night_airflow_percent": (0, 100, 1),
     "background_exchange_per_hour": (0, 3, 0.01),
@@ -41,6 +42,7 @@ POLICY_RANGES = {
     "co2_high": (600, 3000, 10), "co2_clear": (400, 2000, 10),
     "humidity_high": (40, 90, 1), "humidity_clear": (30, 85, 1),
     "shower_high": (45, 95, 1), "shower_clear": (35, 90, 1),
+    "shower_rise": (0, 20, 1), "airing_lead_minutes": (0, 10, 1),
     "cooling_margin": (0.5, 5, 0.1), "window_min_temperature": (12, 24, 0.5),
     "airing_max_drop": (0.3, 3, 0.1), "airing_airflow_limit": (10, 100, 5),
     "airing_radiator_boost": (0, 3, 0.1), "airing_fan_boost": (0, 40, 1),
@@ -98,7 +100,7 @@ def schema_for(step, values):
         fields[probatio.Required("controller", default=values["controller"])] = selector.SelectSelector(
             {"options": ["hysteresis", "pi", "pid"], "mode": "dropdown"})
         for key in ("control_enabled", "floor_enabled", "learning_enabled", "predictive_heating",
-                    "heat_with_window_open", "radiator_compensation",
+                    "heat_with_window_open", "radiator_compensation", "adaptive_kp",
                     "kitchen_control_enabled", "shower_control_enabled", "kitchen_night_allowed"):
             fields[probatio.Required(key, default=values[key])] = selector.BooleanSelector()
         for key, (low, high, increment) in POLICY_RANGES.items():

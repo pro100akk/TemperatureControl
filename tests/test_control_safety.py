@@ -178,6 +178,101 @@ class SafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(c.store.async_delay_save.call_count, 1)
         self.hass.services.async_call.assert_not_awaited()
 
+    async def test_unresponsive_heat_only_valve_backs_off_until_fresh_report(self):
+        c = self.zone(ac_min_off_minutes=0)
+        c.mode = "cool"
+        c.ac_stopped = 0
+        self.states["sensor.room"].state = "25.9"
+        valve = self.states["climate.rad"] = adapter.state(
+            "heat", hvac_modes=["heat"], temperature=29, current_temperature=27, hvac_action="heating",
+            min_temp=0, max_temp=35, target_temp_step=1)
+        self.hass.services.async_call.side_effect = None
+        with patch.object(co, "monotonic") as clock:
+            for now in (0, 1, 60, 120, 180, 239, 240, 300, 360, 420, 479, 480, 540, 779):
+                clock.return_value = now
+                await c.async_tick()
+                self.assertIn("climate.rad", c.owned)
+                self.assertNotIn("climate.ac", c.owned)
+                self.assertFalse(c.radiator_command["confirmed"])
+                self.assertEqual(c.radiator_command["setpoint"], 0)
+                self.assertEqual(c.radiator_command["reported_setpoint"], 29)
+                self.assertEqual(c.radiator_command["last_reported"], valve.last_reported.isoformat())
+            calls = self.hass.services.async_call.await_args_list
+            self.assertEqual([call.args[2].get("temperature") for call in calls], [0] * 5)
+            self.assertTrue(c.commands.issues())
+            valve.last_reported += timedelta(seconds=1)
+            await c.async_tick()
+            self.assertEqual(len(calls), 6)
+            clock.return_value = 840
+            await c.async_tick()
+            self.assertEqual(len(calls), 6)
+            # A late acknowledgement between retries should clear the warning
+            # without a new command. A still-hot valve must keep blocking AC.
+            valve.attributes["temperature"] = 0
+            valve.last_reported += timedelta(seconds=1)
+            await c.async_tick()
+            self.assertTrue(c.radiator_command["confirmed"])
+            self.assertNotIn("climate.rad", c.owned)
+            self.assertEqual(len(calls), 6)
+            self.assertFalse(c.commands.issues())
+            self.assertEqual(c.commands.stats["climate.rad"]["timeouts"], 6)
+            self.assertEqual(self.states["climate.ac"].state, "off")
+            valve.attributes["hvac_action"] = "idle"
+            self.hass.services.async_call.side_effect = self.apply_service
+            await c.async_tick()
+            self.assertEqual(self.states["climate.ac"].state, "cool")
+
+    async def test_standby_delay_does_not_block_changed_request_or_next_stop(self):
+        c = self.zone(command_failure_threshold=1)
+        self.states["climate.rad"] = adapter.state(
+            "heat", hvac_modes=["heat"], temperature=29, min_temp=0, max_temp=35)
+        self.hass.services.async_call.side_effect = None
+        with patch.object(co, "monotonic") as clock:
+            for now, temperature in ((0, "25"), (60, "25"), (61, "20"), (62, "25"),
+                                     (122, "25"), (123, "20"), (124, "25")):
+                clock.return_value = now
+                self.states["sensor.room"].state = temperature
+                self.hass.services.async_call.side_effect = adapter.FakeError("offline") if now == 123 else None
+                await c.async_tick()
+        calls = self.hass.services.async_call.await_args_list
+        self.assertEqual([call.args[2]["temperature"] for call in calls], [0, 22, 0, 22, 0])
+
+    async def test_explicit_standby_still_requires_fresh_report_after_pending_start(self):
+        c = self.zone(radiator_standby_temperature=7)
+        valve = self.states["climate.rad"] = adapter.state(
+            "heat", hvac_modes=["heat"], temperature=7, min_temp=0, max_temp=35, target_temp_step=1)
+        self.hass.services.async_call.side_effect = None
+        await c.async_tick()
+        await c.async_set_mode("off")
+        self.assertFalse(c.radiator_command["confirmed"])
+        self.assertIn("climate.rad", c.owned)
+        self.assertFalse(await c.async_stop())
+        valve.last_reported += timedelta(seconds=1)
+        await c.async_tick()
+        self.assertTrue(c.radiator_command["confirmed"])
+        self.assertNotIn("climate.rad", c.owned)
+        self.assertTrue(await c.async_stop())
+
+    async def test_explicit_standby_respects_native_limits_and_never_raises_lower_setpoint(self):
+        for unit, minimum, step, actual, expected in (
+            ("°C", 0, 1, 29, 7), ("°C", 0, 0.5, 29, 7.5), ("°C", 8, 1, 29, 8),
+            ("°C", 0, 1, 0, 0), ("°F", 32, 1, 82, 45),
+        ):
+            with self.subTest(unit=unit, minimum=minimum, step=step, actual=actual):
+                c = self.zone(radiator_standby_temperature=7.5)
+                self.hass.config.units.temperature_unit = unit
+                self.states["sensor.room"].state = "25.9"
+                valve = self.states["climate.rad"] = adapter.state(
+                    "heat", hvac_modes=["heat"], temperature=actual, min_temp=minimum,
+                    max_temp=35 if unit == "°C" else 95, target_temp_step=step)
+                self.hass.services.async_call.reset_mock()
+                await c.async_tick()
+                await c.async_tick()
+                self.assertEqual(valve.attributes["temperature"], expected)
+                self.assertTrue(c.radiator_command["confirmed"])
+                self.assertEqual(self.hass.services.async_call.await_count, int(actual != expected))
+                self.assertNotIn("climate.rad", c.owned)
+
     async def test_long_confirmation_and_reported_rounding(self):
         c = self.zone(command_confirmation_seconds=300)
         self.states["climate.rad"] = adapter.state("heat", hvac_modes=["heat"], min_temp=5, temperature=5)

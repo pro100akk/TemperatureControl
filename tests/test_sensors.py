@@ -71,11 +71,34 @@ class SensorTests(unittest.TestCase):
         for language in ("en", "ru"):
             data = json.loads((root / f"{language}.json").read_text(encoding="utf-8"))
             for key, states in (("forecast_status", self.module.FORECAST_STATUSES),
+                                ("device_health", self.module.HEALTH),
+                                ("recommendation", self.module.ComfortSensor(self.c, "recommendation")._attr_options),
                                 ("fan_status", self.module.FAN_STATUSES)):
                 self.assertEqual(set(data["entity"]["sensor"][key]["state"]), set(states))
 
     def test_attributes_are_safe_before_first_decision(self):
-        for key in ("status", "forecast_status", "fan_status", "predicted_temperature"):
+        for key in ("status", "forecast_status", "fan_status", "predicted_temperature",
+                    "daily_comfort", "device_health"):
             sensor = self.module.ComfortSensor(self.c, key)
             self.assertIsNone(sensor.native_value)
             self.assertEqual(sensor.extra_state_attributes, {})
+
+    @adapter_tools.immediate_coroutine_test
+    async def test_daily_sensor_and_health_blocked_status(self):
+        self.c.config["control_enabled"] = True
+        self.states["sensor.room"].state = "22"
+        with patch("custom_components.apartment_comfort.coordinator.monotonic", return_value=0) as clock:
+            await self.c.async_tick()
+            clock.return_value = 60
+            await self.c.async_tick()
+        daily = self.module.ComfortSensor(self.c, "daily_comfort")
+        self.assertEqual(daily.native_value, 100)
+        self.assertIn(self.c.daily.today, daily.extra_state_attributes["days"])
+        health = self.module.ComfortSensor(self.c, "device_health")
+        self.assertEqual(health.native_value, "normal")
+        self.states["sensor.room"].state = "20"
+        self.states["climate.ac"].state = "unavailable"
+        await self.c.async_tick()
+        self.assertEqual(health.native_value, "lost")
+        self.assertEqual(health.extra_state_attributes["devices"]["climate.ac"], "lost")
+        self.assertEqual(self.module.ComfortSensor(self.c, "status").native_value, "blocked")

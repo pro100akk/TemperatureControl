@@ -60,11 +60,19 @@ class ComfortNotifications:
             return result
         if data.temperature is None:
             result["room_sensor"] = "Нет актуальной температуры комнаты. Автоматическое управление ограничено. Проверьте датчик."
+        for entity, health in c.commands.health.items():
+            if health == "lost":
+                result[f"unavailable:{entity}"] = (
+                    f"Нет связи или подтверждений от {entity}. Проверьте питание и связь с устройством.")
         for entity in entity_ids(cfg, ACTUATOR_FIELDS):
             state = c.hass.states.get(entity)
             if state is None or state.state in ("unknown", "unavailable"):
                 result[f"unavailable:{entity}"] = f"Устройство {entity} недоступно. Проверьте питание и связь."
-        if d:
+        if c.interlock:
+            result["interlock"] = (
+                "Нагрев и охлаждение заблокированы до подтверждения остановки конфликтующего прибора. "
+                "Проверьте климатические устройства и другие автоматизации.")
+        elif d:
             for key, requested, confirmed, label in (
                 ("radiator_entity", d.radiator, data.radiator_heating, "радиатора"),
                 ("floor_entity", d.floor, data.floor_heating, "тёплого пола"),
@@ -96,7 +104,7 @@ class ComfortNotifications:
         # Stable keys keep changing exception text from restarting the delay.
         command_issues = [issue for issue in c.issues
                           if "unavailable" not in issue and "stale" not in issue
-                          and not issue.startswith("notifications:")]
+                          and not issue.startswith(("notifications:", "interlock:"))]
         if command_issues:
             result["control_issue"] = "Управление ограничено: " + "; ".join(command_issues[:3])
         return result

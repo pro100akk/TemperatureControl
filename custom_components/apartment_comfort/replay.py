@@ -14,7 +14,8 @@ def checkpoint(engine, now, predicted):
         "config": {k: list(v) if isinstance(v, list) else v for k, v in engine.config.items()
                    if k not in ("name", "notification_service")},
         "engine": {k: dict(v) if isinstance(v, dict) else v
-                   for k in (*ENGINE_FIELDS, "fan_ramp", "airing_stage", "coast_until", "coast_target")
+                   for k in (*ENGINE_FIELDS, "fan_ramp", "airing_stage", "coast_until", "coast_target",
+                             "preheat_alarm", "fan_taper")
                    for v in (getattr(engine, k),)}
                   | {"room_samples": list(engine.room_samples)},
         "pid": {k: getattr(engine.pid, k) for k in (*PID_FIELDS, "integral_frozen")},
@@ -30,6 +31,8 @@ def replay_cycle(data, config_overrides=None):
     engine.room_samples = list(saved["engine"].get("room_samples", ()))
     engine.coast_until = saved["engine"].get("coast_until")
     engine.coast_target = saved["engine"].get("coast_target")
+    engine.preheat_alarm = saved["engine"].get("preheat_alarm")
+    engine.fan_taper = saved["engine"].get("fan_taper")
     engine.airing_stage = saved["engine"].get("airing_stage", "normal")
     engine.pid.integral_frozen = saved["pid"].get("integral_frozen", False)
     if saved["engine"].get("fan_ramp") is not None:
@@ -46,6 +49,8 @@ def replay_cycle(data, config_overrides=None):
                                    data.get("override"), predicted_temperature=saved["predicted"]))
     differences = {key: {"recorded": data["decision"].get(key), "replayed": value}
                    for key, value in result.items()
-                   if (key in data["decision"] or key not in ("airing_stage", "shower_airflow_percent"))
+                   if (key in data["decision"] or key not in (
+                       "airing_stage", "shower_airflow_percent", "radiator_boost", "warming_rate",
+                       "preheating", "temperature_minutes", "co2_minutes", "airing_minutes"))
                    and data["decision"].get(key) != value}
     return {"decision": result, "differences": differences}
